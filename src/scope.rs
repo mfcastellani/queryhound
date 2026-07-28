@@ -1,0 +1,503 @@
+//! The scope registry and the async `.scope(name).run(future)` API.
+//!
+//! [`ScopeRegistry`] is the only mutable state QueryHound owns, and it is
+//! always reached through an `Arc` shared between a [`QueryHound`] handle
+//! and its matching [`QueryHoundLayer`](crate::QueryHoundLayer) -- there is
+//! no global or `static` collector anywhere in this crate. Each active
+//! scope gets its own entry with its own lock, so concurrent scopes never
+//! contend with each other beyond the brief map lookup needed to find that
+//! entry.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tracing::Instrument;
+
+use crate::config::{QueryHoundBuilder, QueryHoundConfig};
+use crate::detector;
+use crate::event::QueryEvent;
+use crate::report::QueryReport;
+
+/// The `tracing` target used for the internal span QueryHound creates to
+/// mark an active scope. Not part of the public API.
+pub(crate) const SCOPE_SPAN_TARGET: &str = "queryhound::scope";
+
+/// The field name QueryHound uses to attach a scope's id to its span. Not
+/// part of the public API.
+pub(crate) const SCOPE_ID_FIELD: &str = "queryhound.scope_id";
+
+/// Uniquely identifies one active scope within a [`ScopeRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ScopeId(u64);
+
+impl ScopeId {
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn from_u64(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+struct Collector {
+    events: Vec<QueryEvent>,
+    truncated: bool,
+}
+
+struct ScopeState {
+    name: String,
+    config: QueryHoundConfig,
+    collector: Mutex<Collector>,
+}
+
+/// The registry of currently active scopes, shared between a [`QueryHound`]
+/// handle and its [`QueryHoundLayer`](crate::QueryHoundLayer).
+///
+/// Every scope owns its own [`Mutex`]-protected collector; the registry's
+/// own lock is only ever held for the short map lookup/insert/remove, never
+/// while recording or formatting a query, so concurrent scopes do not
+/// serialize on each other.
+pub(crate) struct ScopeRegistry {
+    next_id: AtomicU64,
+    scopes: Mutex<HashMap<ScopeId, Arc<ScopeState>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while a lock is held would poison it; recovering the inner
+    // value instead of propagating the poison keeps one buggy query
+    // extraction from taking down every other scope in the process.
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl ScopeRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            scopes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn begin(&self, name: String, config: QueryHoundConfig) -> ScopeId {
+        let id = ScopeId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let state = Arc::new(ScopeState {
+            name,
+            config,
+            collector: Mutex::new(Collector {
+                events: Vec::new(),
+                truncated: false,
+            }),
+        });
+        lock(&self.scopes).insert(id, state);
+        id
+    }
+
+    /// Records `event` against `id`, if that scope is still active and has
+    /// not yet reached its configured query limit. Silently does nothing
+    /// if the scope is unknown (for example, because it already ended).
+    pub(crate) fn record(&self, id: ScopeId, event: QueryEvent) {
+        let Some(state) = lock(&self.scopes).get(&id).cloned() else {
+            return;
+        };
+
+        let mut collector = lock(&state.collector);
+        if collector.events.len() < state.config.maximum_queries_per_scope {
+            collector.events.push(event);
+        } else {
+            collector.truncated = true;
+        }
+    }
+
+    /// Removes the scope and returns its collected data, if it was still
+    /// present.
+    fn end(&self, id: ScopeId) -> Option<(String, QueryHoundConfig, Vec<QueryEvent>, bool)> {
+        let state = lock(&self.scopes).remove(&id)?;
+        let mut collector = lock(&state.collector);
+        let events = std::mem::take(&mut collector.events);
+        Some((
+            state.name.clone(),
+            state.config.clone(),
+            events,
+            collector.truncated,
+        ))
+    }
+
+    /// Removes the scope without returning its data. Used for cleanup when
+    /// a scope's future is dropped before completion; safe to call even if
+    /// the scope was already removed by [`Self::end`].
+    fn discard(&self, id: ScopeId) {
+        lock(&self.scopes).remove(&id);
+    }
+}
+
+#[cfg(test)]
+impl ScopeRegistry {
+    /// Test-only diagnostic: the number of currently active scopes. Not
+    /// part of the public API -- see `tests` below for how cancellation
+    /// and task-abort cleanup are verified without exposing this outside
+    /// `cfg(test)`.
+    fn active_scope_count(&self) -> usize {
+        lock(&self.scopes).len()
+    }
+}
+
+/// The entry point for defining QueryHound scopes.
+///
+/// A `QueryHound` is a lightweight, cloneable handle: cloning it shares the
+/// same underlying scope registry (and therefore the same
+/// [`QueryHoundLayer`](crate::QueryHoundLayer)), so it can be stored in
+/// application state and used from multiple tasks concurrently.
+///
+/// Obtain one, together with the [`QueryHoundLayer`](crate::QueryHoundLayer)
+/// you must install in your tracing subscriber, via [`QueryHound::builder`].
+///
+/// # Examples
+///
+/// ```
+/// use queryhound::QueryHound;
+///
+/// # async fn run() {
+/// let (queryhound, _layer) = QueryHound::builder().build().unwrap();
+///
+/// let scoped = queryhound
+///     .scope("load dashboard")
+///     .run(async {
+///         // ...queries executed here are attributed to this scope...
+///         42
+///     })
+///     .await;
+///
+/// scoped.report.assert_clean();
+/// assert_eq!(scoped.output, 42);
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct QueryHound {
+    registry: Arc<ScopeRegistry>,
+    config: QueryHoundConfig,
+}
+
+impl std::fmt::Debug for QueryHound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryHound")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QueryHound {
+    pub(crate) fn new(registry: Arc<ScopeRegistry>, config: QueryHoundConfig) -> Self {
+        Self { registry, config }
+    }
+
+    /// Starts building a `QueryHound` and its matching
+    /// [`QueryHoundLayer`](crate::QueryHoundLayer).
+    ///
+    /// See [`QueryHoundBuilder`] for the available options.
+    pub fn builder() -> QueryHoundBuilder {
+        QueryHoundBuilder::default()
+    }
+
+    /// Begins a new scope named `name`.
+    ///
+    /// `name` is purely descriptive; it is copied into the resulting
+    /// [`QueryReport::scope_name`] and does not need to be unique. Call
+    /// [`.run(future)`](ScopeBuilder::run) on the returned [`ScopeBuilder`]
+    /// to actually execute code inside the scope.
+    pub fn scope(&self, name: impl Into<String>) -> ScopeBuilder<'_> {
+        ScopeBuilder {
+            hound: self,
+            name: name.into(),
+        }
+    }
+}
+
+/// The result of running a [`QueryHound`] scope: the value the scoped
+/// future produced, paired with the [`QueryReport`] describing the
+/// queries observed while it ran.
+///
+/// QueryHound never inspects, converts, or flattens [`Self::output`] --
+/// including when it is itself a `Result`. If the future you pass to
+/// [`ScopeBuilder::run`] returns `Result<T, E>`, `ScopedOutput::output` is
+/// exactly that `Result<T, E>`, unchanged; use `scoped.output?` (or
+/// `scoped.into_parts()`) to handle it exactly as you would have without
+/// QueryHound.
+///
+/// # Examples
+///
+/// ```
+/// use queryhound::QueryHound;
+///
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// let (queryhound, _layer) = QueryHound::builder().build()?;
+///
+/// let scoped = queryhound
+///     .scope("load users")
+///     .run(async { Ok::<_, std::io::Error>(vec![1, 2, 3]) })
+///     .await;
+///
+/// scoped.report.assert_clean();
+/// let users = scoped.output?;
+/// assert_eq!(users, vec![1, 2, 3]);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct ScopedOutput<T> {
+    /// The value produced by the future passed to [`ScopeBuilder::run`],
+    /// preserved exactly as returned.
+    pub output: T,
+    /// The report describing the queries observed while the future ran.
+    pub report: QueryReport,
+}
+
+impl<T> ScopedOutput<T> {
+    /// Returns a reference to the scoped future's output.
+    pub fn output(&self) -> &T {
+        &self.output
+    }
+
+    /// Returns a reference to the report.
+    pub fn report(&self) -> &QueryReport {
+        &self.report
+    }
+
+    /// Consumes `self`, returning `(output, report)`.
+    pub fn into_parts(self) -> (T, QueryReport) {
+        (self.output, self.report)
+    }
+}
+
+/// A not-yet-started QueryHound scope, created by [`QueryHound::scope`].
+#[derive(Debug)]
+pub struct ScopeBuilder<'a> {
+    hound: &'a QueryHound,
+    name: String,
+}
+
+impl ScopeBuilder<'_> {
+    /// Runs `future` to completion inside a new QueryHound scope and
+    /// returns a [`ScopedOutput`] pairing `future`'s own output with the
+    /// resulting [`QueryReport`].
+    ///
+    /// Internally, this creates a `tracing` span carrying the scope's
+    /// internal id and polls `future` [instrumented](tracing::Instrument)
+    /// with it, so [`QueryHoundLayer`](crate::QueryHoundLayer) can attribute
+    /// any SQLx query events emitted while `future` (or anything it awaits
+    /// directly) is running to this scope. Nested `.await` calls made from
+    /// within `future` automatically inherit the span; code moved to a
+    /// separate task with `tokio::spawn` does not, and must be
+    /// [`.instrument`](tracing::Instrument::instrument)-ed explicitly if
+    /// its queries should count toward this scope -- see the crate-level
+    /// documentation for a complete example of both cases.
+    ///
+    /// The scope's registry entry is guaranteed to be removed regardless
+    /// of how `future` ends: normal completion (with any output, including
+    /// an `Err`), a panic while unwinding, being dropped before completion
+    /// (for example, losing a `tokio::select!` branch or a
+    /// `tokio::time::timeout` expiring), or the enclosing `tokio` task
+    /// being aborted (`tokio::task::JoinHandle::abort`). Cleanup is
+    /// guaranteed by an internal RAII guard whose `Drop` implementation
+    /// unregisters the scope, not merely by code placed after the
+    /// `.await`; the guard's `Drop` impl cannot itself panic.
+    pub async fn run<F, T>(self, future: F) -> ScopedOutput<T>
+    where
+        F: Future<Output = T> + Send,
+    {
+        let ScopeBuilder { hound, name } = self;
+        let registry = Arc::clone(&hound.registry);
+        let scope_id = registry.begin(name.clone(), hound.config.clone());
+
+        struct ScopeGuard<'r> {
+            registry: &'r ScopeRegistry,
+            id: ScopeId,
+        }
+
+        impl Drop for ScopeGuard<'_> {
+            fn drop(&mut self) {
+                self.registry.discard(self.id);
+            }
+        }
+
+        let guard = ScopeGuard {
+            registry: &registry,
+            id: scope_id,
+        };
+
+        let span = tracing::info_span!(
+            target: SCOPE_SPAN_TARGET,
+            "queryhound_scope",
+            { SCOPE_ID_FIELD } = scope_id.as_u64(),
+        );
+
+        let output = future.instrument(span).await;
+
+        let (name, config, events, truncated) =
+            registry
+                .end(scope_id)
+                .unwrap_or((name, hound.config.clone(), Vec::new(), false));
+        drop(guard);
+
+        let report = detector::build_report(name, &config, events, truncated);
+        ScopedOutput { output, report }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_ids_are_unique_and_increasing() {
+        let registry = ScopeRegistry::new();
+        let a = registry.begin("a".to_owned(), QueryHoundConfig::default());
+        let b = registry.begin("b".to_owned(), QueryHoundConfig::default());
+        assert_ne!(a, b);
+        assert!(b.as_u64() > a.as_u64());
+    }
+
+    #[test]
+    fn record_is_a_no_op_for_unknown_scope() {
+        let registry = ScopeRegistry::new();
+        registry.record(
+            ScopeId::from_u64(999),
+            QueryEvent {
+                statement: "SELECT 1".to_owned(),
+                summary: None,
+                rows_affected: None,
+                rows_returned: None,
+                elapsed: None,
+            },
+        );
+        // No panic, and nothing to observe: this scope was never begun.
+    }
+
+    #[test]
+    fn end_removes_the_scope_and_returns_its_events() {
+        let registry = ScopeRegistry::new();
+        let id = registry.begin("scope".to_owned(), QueryHoundConfig::default());
+        registry.record(
+            id,
+            QueryEvent {
+                statement: "SELECT 1".to_owned(),
+                summary: None,
+                rows_affected: None,
+                rows_returned: None,
+                elapsed: None,
+            },
+        );
+
+        let (name, _config, events, truncated) = registry.end(id).expect("scope was active");
+        assert_eq!(name, "scope");
+        assert_eq!(events.len(), 1);
+        assert!(!truncated);
+
+        assert!(registry.end(id).is_none());
+    }
+
+    #[test]
+    fn maximum_queries_per_scope_truncates_and_preserves_earlier_events() {
+        let registry = ScopeRegistry::new();
+        let config = QueryHoundConfig {
+            maximum_queries_per_scope: 2,
+            ..QueryHoundConfig::default()
+        };
+        let id = registry.begin("scope".to_owned(), config);
+
+        for _ in 0..5 {
+            registry.record(
+                id,
+                QueryEvent {
+                    statement: "SELECT 1".to_owned(),
+                    summary: None,
+                    rows_affected: None,
+                    rows_returned: None,
+                    elapsed: None,
+                },
+            );
+        }
+
+        let (_, _, events, truncated) = registry.end(id).expect("scope was active");
+        assert_eq!(events.len(), 2);
+        assert!(truncated);
+    }
+
+    #[tokio::test]
+    async fn run_preserves_the_future_output() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .build()
+            .expect("default config is valid");
+        let scoped = queryhound.scope("scope").run(async { vec![1, 2, 3] }).await;
+        assert_eq!(scoped.output, vec![1, 2, 3]);
+        assert!(scoped.report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn run_preserves_a_result_output_without_flattening_it() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .build()
+            .expect("default config is valid");
+        let scoped: ScopedOutput<Result<i32, &str>> =
+            queryhound.scope("scope").run(async { Err("boom") }).await;
+        assert_eq!(scoped.output, Err("boom"));
+        assert!(
+            scoped.report.is_clean(),
+            "an application error must not itself be a query violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_task_abort_removes_the_scope_and_leaves_registry_usable() {
+        // Exercises the exact cancellation pattern required by the spec:
+        // spawn a scope running a pending future, abort the task, and
+        // confirm the registry entry is gone and a later scope still
+        // works normally. `active_scope_count` is a `cfg(test)`-only
+        // diagnostic (see above) precisely so this check never needs to
+        // be exposed on the public `QueryHound`/`ScopeBuilder` API.
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .build()
+            .expect("default config is valid");
+        let registry_handle = Arc::clone(&queryhound.registry);
+
+        let spawned = {
+            let queryhound = queryhound.clone();
+            tokio::spawn(async move {
+                queryhound
+                    .scope("cancelled scope")
+                    .run(std::future::pending::<()>())
+                    .await
+            })
+        };
+
+        // Give the spawned task at least one poll so its scope is
+        // actually registered before we abort it -- otherwise this test
+        // would trivially pass without exercising cleanup at all.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            registry_handle.active_scope_count(),
+            1,
+            "the spawned scope should have registered by now"
+        );
+
+        spawned.abort();
+        let _ = spawned.await;
+
+        assert_eq!(
+            registry_handle.active_scope_count(),
+            0,
+            "aborting the task must remove its scope"
+        );
+
+        // A later scope must behave completely normally: no leaked state,
+        // no misattributed events.
+        let scoped = queryhound.scope("after abort").run(async { "ok" }).await;
+        assert_eq!(scoped.output, "ok");
+        assert!(scoped.report.is_clean());
+        assert_eq!(scoped.report.total_queries, 0);
+        assert_eq!(registry_handle.active_scope_count(), 0);
+    }
+}

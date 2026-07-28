@@ -2,5 +2,21 @@
 name = "queryhound"
 version = "0.1.0"
 edition = "2024"
+authors = ["Marcelo Castellani"]
+rust-version = "1.85"
+description = "Detect probable N+1 SQL query patterns in SQLx applications using tracing"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mfcastellani/queryhound"
+readme = "README.md"
+keywords = ["sqlx", "database", "n-plus-one", "tracing", "testing"]
+categories = ["development-tools::testing", "database"]
 
 [dependencies]
+tracing = "0.1"
+tracing-subscriber = "0.3"
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+
