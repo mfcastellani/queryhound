@@ -308,6 +308,7 @@ scenario.
 | `repetition_threshold` | `3` | A group is a violation once executed *more* than this many times. Must be at least `1`. |
 | `select_only` | `true` | When `true`, only `SELECT`-classified statements are tracked in `QueryReport::groups` at all. When `false`, every statement type is tracked for visibility -- but violations are, in either case, only ever raised for `SELECT`-classified statements; repeated-statement detection is a SELECT-only heuristic regardless of this flag. |
 | `ignored_patterns` | `[]` | Substrings matched against each statement's *canonical* form (see below). Any match excludes that statement from grouping and violations entirely (it is still counted in `total_queries`). |
+| `ignored_regex_patterns` | `[]` | Regexes matched against each statement's *canonical* form, in addition to (not instead of) `ignored_patterns`. Requires the `regex` crate feature; see [Regex-based ignore patterns](#regex-based-ignore-patterns). |
 | `maximum_queries_per_scope` | `10,000` | Caps how many queries one scope collects. Once reached, further queries in that scope are dropped, the report is marked `truncated`, and a single `QueryLimitExceeded` violation is added. Must be at least `1`. |
 
 ```rust
@@ -325,6 +326,58 @@ let (queryhound, layer) = QueryHound::builder()
 
 Invalid configuration (a `repetition_threshold` or `maximum_queries_per_scope`
 of `0`) is rejected by `.build()` with a `ConfigError`, never a panic.
+
+### Regex-based ignore patterns
+
+Enable the `regex` crate feature to ignore statements by regex, in addition
+to the always-available substring matching:
+
+```toml
+[dependencies]
+queryhound = { version = "0.1", features = ["regex"] }
+```
+
+```rust,ignore
+use queryhound::QueryHound;
+
+let (queryhound, layer) = QueryHound::builder()
+    .ignore_statement_regex(r"^SELECT pg_advisory_lock\(\d+\)$")
+    .build()?;
+```
+
+Like `ignore_statement`, the pattern is matched against each statement's
+*canonical* form, and a match excludes the statement from grouping and
+violations entirely while still counting it in `total_queries`. Patterns are
+compiled once, in `.build()`; an invalid pattern is rejected with
+`ConfigError::InvalidIgnoreRegex`, never a panic. This feature is off by
+default so applications that don't need regex matching don't pay for the
+`regex` crate's compile time or binary size.
+
+### Per-scope threshold overrides
+
+`repetition_threshold` is usually set once on the `QueryHound` handle and
+shared by every scope. A specific scope that's expected to repeat a
+`SELECT` more than the rest of the application -- a pagination loop or a
+batch worker, both called out in
+[False-positive guidance](#false-positive-guidance) -- can override it for
+just that scope, without building a second `QueryHound` instance:
+
+```rust,ignore
+let scoped = queryhound
+    .scope("paginated export")
+    .repetition_threshold(500)
+    .run(async {
+        // ...intentionally repeated per-page SELECTs...
+    })
+    .await;
+```
+
+The override applies only to the scope it's attached to; every other scope
+started from the same `QueryHound` handle keeps using the handle's own
+configured threshold. A `0` override is clamped to `1` rather than rejected,
+since `ScopeBuilder` methods can't return a `Result` the way
+`QueryHoundBuilder::build()` does -- per this crate's design, normal use
+never panics outside `QueryReport::assert_clean()`.
 
 ### Statement canonicalization
 
@@ -619,17 +672,27 @@ event shape that breaks compatibility will be called out in the changelog.
 Ideas explicitly deferred out of this MVP (see the project's design goals
 for the full non-goal list):
 
-- Regex-based ignore patterns (compiled once at build time), in addition to
-  today's substring matching.
 - Optional case-insensitive canonicalization via a real SQL lexer, once one
   can be added without risking corruption of quoted content.
-- Axum/Tower middleware built on top of the same scope API.
-- Optional per-scope configuration overrides (today, every scope shares the
-  `QueryHound` instance's configuration).
+- Axum/Tower middleware built on top of the same scope API, opening a scope
+  per request automatically.
 - A real PostgreSQL (or other driver) integration test gated by
   `DATABASE_URL`, if a specific deployment needs confidence beyond the
   backend-agnostic `QueryLogger` reasoning in
   [Supported SQLx version](#supported-sqlx-version).
+- An optional `serde` feature to (de)serialize `QueryReport`, `QueryGroup`,
+  and `QueryViolation`, so applications can export reports as structured
+  data (CI artifacts, custom dashboards) without QueryHound picking a
+  specific exporter format itself.
+- Baseline/snapshot testing: capture a scope's current violations to a file
+  and compare future runs against it, so adopting QueryHound in an existing
+  codebase can fail CI only on *new* N+1 patterns instead of every
+  pre-existing one at once.
+- A per-pattern repetition allowance (for example,
+  `allow_repetition("SELECT ... FROM permissions", 50)`) that raises the
+  threshold for one ignore pattern instead of excluding it from the report
+  entirely, for statements that are expected to repeat but should still stay
+  visible and bounded.
 
 Explicitly **not** planned, per this project's design goals: automatic
 eager-loading recommendations, query-plan/`EXPLAIN` inspection, PostgreSQL

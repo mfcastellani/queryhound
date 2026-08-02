@@ -212,7 +212,17 @@ impl QueryHound {
         ScopeBuilder {
             hound: self,
             name: name.into(),
+            repetition_threshold: None,
         }
+    }
+
+    /// The configuration this handle was built with.
+    ///
+    /// Every scope started from this handle uses this configuration,
+    /// except for whatever a scope-level override (for example,
+    /// [`ScopeBuilder::repetition_threshold`]) replaces for that one scope.
+    pub fn config(&self) -> &QueryHoundConfig {
+        &self.config
     }
 }
 
@@ -277,9 +287,56 @@ impl<T> ScopedOutput<T> {
 pub struct ScopeBuilder<'a> {
     hound: &'a QueryHound,
     name: String,
+    repetition_threshold: Option<usize>,
 }
 
 impl ScopeBuilder<'_> {
+    /// Overrides [`QueryHoundConfig::repetition_threshold`] for this scope
+    /// only, leaving the [`QueryHound`] handle's own configuration (and
+    /// every other scope started from it) untouched.
+    ///
+    /// Useful for the exact false-positive cases the crate-level
+    /// documentation calls out -- a pagination loop or batch worker that
+    /// intentionally repeats the same `SELECT` more often than the rest of
+    /// the application -- without building a second [`QueryHound`] instance
+    /// just to raise the threshold for one operation.
+    ///
+    /// A `threshold` of `0` is clamped to `1` (the same minimum
+    /// [`QueryHoundConfig::repetition_threshold`] enforces at `.build()`
+    /// time). This method never fails or panics -- unlike top-level
+    /// configuration, a scope-level override cannot be validated ahead of
+    /// time with a `Result`, and per this crate's design, normal use never
+    /// panics outside [`QueryReport::assert_clean`](crate::QueryReport::assert_clean).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use queryhound::QueryHound;
+    ///
+    /// # async fn run() {
+    /// let (queryhound, _layer) = QueryHound::builder()
+    ///     .repetition_threshold(3)
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// // This scope pages through results on purpose, so it gets a much
+    /// // higher threshold than the rest of the application.
+    /// let scoped = queryhound
+    ///     .scope("paginated export")
+    ///     .repetition_threshold(500)
+    ///     .run(async {
+    ///         // ...intentionally repeated per-page SELECTs...
+    ///     })
+    ///     .await;
+    ///
+    /// scoped.report.assert_clean();
+    /// # }
+    /// ```
+    pub fn repetition_threshold(mut self, threshold: usize) -> Self {
+        self.repetition_threshold = Some(threshold.max(1));
+        self
+    }
+
     /// Runs `future` to completion inside a new QueryHound scope and
     /// returns a [`ScopedOutput`] pairing `future`'s own output with the
     /// resulting [`QueryReport`].
@@ -308,9 +365,17 @@ impl ScopeBuilder<'_> {
     where
         F: Future<Output = T> + Send,
     {
-        let ScopeBuilder { hound, name } = self;
+        let ScopeBuilder {
+            hound,
+            name,
+            repetition_threshold,
+        } = self;
+        let mut config = hound.config.clone();
+        if let Some(threshold) = repetition_threshold {
+            config.repetition_threshold = threshold;
+        }
         let registry = Arc::clone(&hound.registry);
-        let scope_id = registry.begin(name.clone(), hound.config.clone());
+        let scope_id = registry.begin(name.clone(), config.clone());
 
         struct ScopeGuard<'r> {
             registry: &'r ScopeRegistry,
@@ -336,10 +401,9 @@ impl ScopeBuilder<'_> {
 
         let output = future.instrument(span).await;
 
-        let (name, config, events, truncated) =
-            registry
-                .end(scope_id)
-                .unwrap_or((name, hound.config.clone(), Vec::new(), false));
+        let (name, config, events, truncated) = registry
+            .end(scope_id)
+            .unwrap_or((name, config, Vec::new(), false));
         drop(guard);
 
         let report = detector::build_report(name, &config, events, truncated);
@@ -434,6 +498,115 @@ mod tests {
         let scoped = queryhound.scope("scope").run(async { vec![1, 2, 3] }).await;
         assert_eq!(scoped.output, vec![1, 2, 3]);
         assert!(scoped.report.is_clean());
+    }
+
+    #[tokio::test]
+    async fn scope_level_threshold_override_is_used_instead_of_the_handle_default() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .repetition_threshold(3)
+            .build()
+            .expect("default config is valid");
+
+        let scoped = queryhound
+            .scope("paginated export")
+            .repetition_threshold(10)
+            .run(async {
+                let registry = &queryhound.registry;
+                // The first scope started on a fresh registry is always
+                // `ScopeId(0)` (see `scope_ids_are_unique_and_increasing`
+                // above), so this test can record directly against it
+                // without threading the id out of `run` itself.
+                let scope_id = ScopeId::from_u64(0);
+                for _ in 0..5 {
+                    registry.record(
+                        scope_id,
+                        QueryEvent {
+                            statement: "SELECT 1".to_owned(),
+                            summary: None,
+                            rows_affected: None,
+                            rows_returned: None,
+                            elapsed: None,
+                        },
+                    );
+                }
+            })
+            .await;
+
+        assert!(
+            scoped.report.is_clean(),
+            "5 executions must be clean against the scope-level threshold of 10"
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_without_an_override_uses_the_handle_default_threshold() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .repetition_threshold(3)
+            .build()
+            .expect("default config is valid");
+
+        let scoped = queryhound
+            .scope("plain scope")
+            .run(async {
+                let registry = &queryhound.registry;
+                // The first scope started on a fresh registry is always
+                // `ScopeId(0)` (see `scope_ids_are_unique_and_increasing`
+                // above), so this test can record directly against it
+                // without threading the id out of `run` itself.
+                let scope_id = ScopeId::from_u64(0);
+                for _ in 0..5 {
+                    registry.record(
+                        scope_id,
+                        QueryEvent {
+                            statement: "SELECT 1".to_owned(),
+                            summary: None,
+                            rows_affected: None,
+                            rows_returned: None,
+                            elapsed: None,
+                        },
+                    );
+                }
+            })
+            .await;
+
+        assert!(
+            !scoped.report.is_clean(),
+            "5 executions must violate the handle-level threshold of 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_level_threshold_override_of_zero_is_clamped_to_one() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .build()
+            .expect("default config is valid");
+
+        let scoped = queryhound
+            .scope("clamped scope")
+            .repetition_threshold(0)
+            .run(async {
+                let registry = &queryhound.registry;
+                let scope_id = ScopeId::from_u64(0);
+                for _ in 0..2 {
+                    registry.record(
+                        scope_id,
+                        QueryEvent {
+                            statement: "SELECT 1".to_owned(),
+                            summary: None,
+                            rows_affected: None,
+                            rows_returned: None,
+                            elapsed: None,
+                        },
+                    );
+                }
+            })
+            .await;
+
+        assert!(
+            !scoped.report.is_clean(),
+            "a threshold override of 0 must be clamped to 1, not silently ignored"
+        );
+        assert_eq!(scoped.report.violations[0].threshold, 1);
     }
 
     #[tokio::test]

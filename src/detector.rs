@@ -12,6 +12,19 @@ use crate::event::QueryEvent;
 use crate::fingerprint::{self, StatementKind};
 use crate::report::{QueryGroup, QueryReport, QueryViolation, ViolationKind};
 
+#[cfg(feature = "regex")]
+fn is_ignored_by_regex(config: &QueryHoundConfig, canonical: &str) -> bool {
+    config
+        .ignored_regex_patterns
+        .iter()
+        .any(|pattern| pattern.regex().is_match(canonical))
+}
+
+#[cfg(not(feature = "regex"))]
+fn is_ignored_by_regex(_config: &QueryHoundConfig, _canonical: &str) -> bool {
+    false
+}
+
 struct Accumulator {
     representative_statement: String,
     executions: usize,
@@ -45,7 +58,8 @@ pub(crate) fn build_report(
         let is_ignored = config
             .ignored_patterns
             .iter()
-            .any(|pattern| canonical.contains(pattern.as_str()));
+            .any(|pattern| canonical.contains(pattern.as_str()))
+            || is_ignored_by_regex(config, &canonical);
         if is_ignored {
             continue;
         }
@@ -346,6 +360,52 @@ mod tests {
         assert!(report.is_clean());
         assert!(report.groups.is_empty());
         assert_eq!(report.total_queries, 10);
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn statements_matching_a_regex_ignore_pattern_are_excluded_from_groups_but_counted_in_total() {
+        use crate::config::IgnoredRegexPattern;
+
+        let config = QueryHoundConfig {
+            repetition_threshold: 3,
+            ignored_regex_patterns: vec![IgnoredRegexPattern {
+                pattern: r"^SELECT pg_advisory_lock\(\d+\)$".to_owned(),
+                regex: regex::Regex::new(r"^SELECT pg_advisory_lock\(\d+\)$").unwrap(),
+            }],
+            ..QueryHoundConfig::default()
+        };
+        let report = build_report(
+            "scope".to_owned(),
+            &config,
+            events("SELECT pg_advisory_lock(1)", 10),
+            false,
+        );
+        assert!(report.is_clean());
+        assert!(report.groups.is_empty());
+        assert_eq!(report.total_queries, 10);
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn statements_not_matching_a_regex_ignore_pattern_are_still_tracked() {
+        use crate::config::IgnoredRegexPattern;
+
+        let config = QueryHoundConfig {
+            repetition_threshold: 3,
+            ignored_regex_patterns: vec![IgnoredRegexPattern {
+                pattern: r"^SELECT pg_advisory_lock\(\d+\)$".to_owned(),
+                regex: regex::Regex::new(r"^SELECT pg_advisory_lock\(\d+\)$").unwrap(),
+            }],
+            ..QueryHoundConfig::default()
+        };
+        let report = build_report(
+            "scope".to_owned(),
+            &config,
+            events("SELECT * FROM users", 4),
+            false,
+        );
+        assert!(!report.is_clean());
     }
 
     #[test]

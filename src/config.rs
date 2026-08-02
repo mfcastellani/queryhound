@@ -4,6 +4,48 @@ use crate::layer::QueryHoundLayer;
 use crate::scope::{QueryHound, ScopeRegistry};
 use std::sync::Arc;
 
+/// A compiled regex ignore pattern, paired with the source text it was
+/// compiled from.
+///
+/// Obtained through [`QueryHoundConfig::ignored_regex_patterns`]. Requires
+/// the `regex` crate feature.
+///
+/// # Equality
+///
+/// [`regex::Regex`] itself has no [`PartialEq`] impl (comparing compiled
+/// automatons is not meaningful), so equality here compares only the
+/// original [`pattern`](Self::pattern) text, matching how
+/// [`QueryHoundConfig::ignored_patterns`] is compared.
+#[cfg(feature = "regex")]
+#[derive(Debug, Clone)]
+pub struct IgnoredRegexPattern {
+    pub(crate) pattern: String,
+    pub(crate) regex: regex::Regex,
+}
+
+#[cfg(feature = "regex")]
+impl IgnoredRegexPattern {
+    /// The original regex source text this pattern was compiled from.
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// The compiled regex.
+    pub fn regex(&self) -> &regex::Regex {
+        &self.regex
+    }
+}
+
+#[cfg(feature = "regex")]
+impl PartialEq for IgnoredRegexPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
+}
+
+#[cfg(feature = "regex")]
+impl Eq for IgnoredRegexPattern {}
+
 /// Configuration controlling how QueryHound groups queries and decides
 /// whether a group is a violation.
 ///
@@ -45,6 +87,16 @@ pub struct QueryHoundConfig {
     /// (though they still count toward
     /// [`QueryReport::total_queries`](crate::QueryReport::total_queries)).
     pub ignored_patterns: Vec<String>,
+    /// Statements whose canonical form matches any of these compiled
+    /// regexes are excluded entirely from grouping, tracking, and
+    /// violations, exactly like [`ignored_patterns`](Self::ignored_patterns)
+    /// but with regex matching instead of a plain substring search.
+    ///
+    /// Requires the `regex` crate feature. Populated via
+    /// [`QueryHoundBuilder::ignore_statement_regex`], which compiles and
+    /// validates each pattern once, in `.build()`.
+    #[cfg(feature = "regex")]
+    pub ignored_regex_patterns: Vec<IgnoredRegexPattern>,
     /// The maximum number of queries collected per scope. Must be at
     /// least `1`. Once reached, further queries in that scope are not
     /// recorded; see [`crate::ViolationKind::QueryLimitExceeded`].
@@ -57,6 +109,8 @@ impl Default for QueryHoundConfig {
             repetition_threshold: 3,
             select_only: true,
             ignored_patterns: Vec::new(),
+            #[cfg(feature = "regex")]
+            ignored_regex_patterns: Vec::new(),
             maximum_queries_per_scope: 10_000,
         }
     }
@@ -71,6 +125,16 @@ pub enum ConfigError {
     /// [`QueryHoundConfig::maximum_queries_per_scope`] was `0`.
     #[error("maximum_queries_per_scope must be at least 1, got 0")]
     ZeroMaximumQueriesPerScope,
+    /// A pattern passed to
+    /// [`QueryHoundBuilder::ignore_statement_regex`] failed to compile.
+    #[cfg(feature = "regex")]
+    #[error("invalid ignore regex {pattern:?}: {message}")]
+    InvalidIgnoreRegex {
+        /// The regex source text that failed to compile.
+        pattern: String,
+        /// The compiler's error message.
+        message: String,
+    },
 }
 
 /// Builds a [`QueryHound`] and its matching [`QueryHoundLayer`].
@@ -94,6 +158,11 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Default)]
 pub struct QueryHoundBuilder {
     config: QueryHoundConfig,
+    /// Regex source patterns queued by [`QueryHoundBuilder::ignore_statement_regex`],
+    /// compiled and validated only in [`QueryHoundBuilder::build`], consistent
+    /// with every other validation this builder performs.
+    #[cfg(feature = "regex")]
+    pending_regex_patterns: Vec<String>,
 }
 
 impl QueryHoundBuilder {
@@ -119,6 +188,26 @@ impl QueryHoundBuilder {
         self
     }
 
+    /// Queues a regex pattern to be compiled into
+    /// [`QueryHoundConfig::ignored_regex_patterns`].
+    ///
+    /// Like [`ignore_statement`](Self::ignore_statement), the pattern is
+    /// matched against the *canonical* form of each statement (see
+    /// [`crate::fingerprint::canonicalize`]); any statement whose canonical
+    /// form matches the regex anywhere (not only at the start) is ignored.
+    ///
+    /// The pattern is not compiled here -- an invalid regex is only
+    /// reported once, as a [`ConfigError::InvalidIgnoreRegex`], from
+    /// [`build`](Self::build), consistent with every other validation this
+    /// builder performs.
+    ///
+    /// Requires the `regex` crate feature.
+    #[cfg(feature = "regex")]
+    pub fn ignore_statement_regex(mut self, pattern: impl Into<String>) -> Self {
+        self.pending_regex_patterns.push(pattern.into());
+        self
+    }
+
     /// Sets [`QueryHoundConfig::maximum_queries_per_scope`].
     pub fn maximum_queries_per_scope(mut self, maximum: usize) -> Self {
         self.config.maximum_queries_per_scope = maximum;
@@ -135,7 +224,9 @@ impl QueryHoundBuilder {
     /// Returns [`ConfigError`] if
     /// [`repetition_threshold`](QueryHoundConfig::repetition_threshold) or
     /// [`maximum_queries_per_scope`](QueryHoundConfig::maximum_queries_per_scope)
-    /// is `0`.
+    /// is `0`, or (with the `regex` feature) if a pattern passed to
+    /// [`ignore_statement_regex`](Self::ignore_statement_regex) fails to
+    /// compile.
     pub fn build(self) -> Result<(QueryHound, QueryHoundLayer), ConfigError> {
         if self.config.repetition_threshold == 0 {
             return Err(ConfigError::ZeroRepetitionThreshold);
@@ -144,8 +235,27 @@ impl QueryHoundBuilder {
             return Err(ConfigError::ZeroMaximumQueriesPerScope);
         }
 
+        #[cfg(feature = "regex")]
+        let config = {
+            let mut config = self.config;
+            for pattern in self.pending_regex_patterns {
+                let regex = regex::Regex::new(&pattern).map_err(|source| {
+                    ConfigError::InvalidIgnoreRegex {
+                        pattern: pattern.clone(),
+                        message: source.to_string(),
+                    }
+                })?;
+                config
+                    .ignored_regex_patterns
+                    .push(IgnoredRegexPattern { pattern, regex });
+            }
+            config
+        };
+        #[cfg(not(feature = "regex"))]
+        let config = self.config;
+
         let registry = Arc::new(ScopeRegistry::new());
-        let queryhound = QueryHound::new(Arc::clone(&registry), self.config);
+        let queryhound = QueryHound::new(Arc::clone(&registry), config);
         let layer = QueryHoundLayer::new(registry);
         Ok((queryhound, layer))
     }
@@ -185,5 +295,33 @@ mod tests {
             .maximum_queries_per_scope(100)
             .build();
         assert!(result.is_ok());
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn builder_compiles_valid_regex_ignore_patterns() {
+        let (queryhound, _layer) = QueryHound::builder()
+            .ignore_statement_regex(r"^SELECT pg_advisory_lock\(\d+\)$")
+            .build()
+            .expect("valid regex should compile");
+        assert_eq!(queryhound.config().ignored_regex_patterns.len(), 1);
+        assert_eq!(
+            queryhound.config().ignored_regex_patterns[0].pattern(),
+            r"^SELECT pg_advisory_lock\(\d+\)$"
+        );
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn builder_rejects_invalid_regex_ignore_pattern() {
+        let result = QueryHound::builder()
+            .ignore_statement_regex("(unclosed")
+            .build();
+        match result.unwrap_err() {
+            ConfigError::InvalidIgnoreRegex { pattern, .. } => {
+                assert_eq!(pattern, "(unclosed");
+            }
+            other => panic!("expected InvalidIgnoreRegex, got {other:?}"),
+        }
     }
 }

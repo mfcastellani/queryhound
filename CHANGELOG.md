@@ -45,3 +45,18 @@ final pre-release state, not a diff against a prior published version.
 - Unit tests, tracing integration tests, concurrent-scope tests (including
   real multi-threaded Tokio execution and `tokio::task::JoinHandle::abort`
   cleanup), and a SQLite-backed SQLx integration test.
+- Optional `regex` crate feature: `QueryHoundBuilder::ignore_statement_regex`
+  queues a regex ignore pattern, compiled and validated once in `.build()`
+  alongside every other configuration check (invalid patterns are rejected
+  with `ConfigError::InvalidIgnoreRegex`, never a panic). Matches are
+  evaluated in addition to, not instead of, the existing substring-based
+  `ignore_statement`. Off by default so applications that don't need it
+  don't pay for the `regex` crate's compile time or binary size.
+- Per-scope `repetition_threshold` overrides via
+  `QueryHound::scope(name).repetition_threshold(n)`, for scopes (pagination,
+  batch workers) that are expected to repeat a `SELECT` more than the rest
+  of the application, without building a second `QueryHound` instance. A `0`
+  override is clamped to `1` rather than rejected, since `ScopeBuilder`
+  can't return a `Result` the way `QueryHoundBuilder::build()` does.
+- `QueryHound::config()`, a read-only accessor for the configuration a
+  handle was built with.
