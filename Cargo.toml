@@ -1,6 +1,6 @@
 [package]
 name = "queryhound"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["Marcelo Castellani"]
 rust-version = "1.85"

@@ -306,10 +306,20 @@ mod tests {
             captured: captured.clone(),
         };
         tracing::subscriber::with_default(subscriber, f);
-        Arc::try_unwrap(captured)
-            .expect("no other references remain after with_default returns")
-            .into_inner()
-            .expect("test mutex is never poisoned")
+        // Deliberately drain through the `Mutex` instead of
+        // `Arc::try_unwrap`-ing `captured`. `tracing-core` maintains a
+        // process-wide (not thread-local) weak-dispatcher registry that it
+        // walks -- via `Weak::upgrade`, on *any* thread -- whenever a brand
+        // new callsite is registered anywhere in the process, to recompute
+        // that callsite's interest. That upgrade briefly creates a strong
+        // reference to this subscriber (and therefore to `captured`)
+        // independent of whether this function's `with_default` scope has
+        // already returned, so `Arc::try_unwrap` here was observed to fail
+        // intermittently under concurrent test execution even though the
+        // right event had already been recorded. Draining the `Vec`
+        // in-place sidesteps the race instead of racing to unwrap sole
+        // ownership.
+        std::mem::take(&mut *captured.lock().expect("test mutex is never poisoned"))
     }
 
     #[test]
