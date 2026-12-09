@@ -17,6 +17,7 @@ use std::sync::Arc;
 /// original [`pattern`](Self::pattern) text, matching how
 /// [`QueryHoundConfig::ignored_patterns`] is compared.
 #[cfg(feature = "regex")]
+#[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
 #[derive(Debug, Clone)]
 pub struct IgnoredRegexPattern {
     pub(crate) pattern: String,
@@ -54,7 +55,16 @@ impl Eq for IgnoredRegexPattern {}
 /// or add a handful of [`ignored_patterns`](Self::ignored_patterns).
 ///
 /// Construct one through [`QueryHound::builder`], which validates the
-/// configuration before any [`QueryHound`] or [`QueryHoundLayer`] is built.
+/// configuration before any [`QueryHound`] or [`QueryHoundLayer`] is built,
+/// and read it back through [`QueryHound::config`].
+///
+/// The struct is `#[non_exhaustive]`, so it cannot be built with a struct
+/// literal outside this crate. Besides leaving room for new options, this
+/// keeps the `regex` feature additive: the
+/// [`ignored_regex_patterns`](Self::ignored_regex_patterns) field only
+/// exists when that feature is enabled, and since no downstream code can
+/// spell out the full list of fields, another crate in the dependency graph
+/// turning the feature on can never break yours.
 ///
 /// # Examples
 ///
@@ -66,6 +76,7 @@ impl Eq for IgnoredRegexPattern {}
 /// assert!(config.select_only);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct QueryHoundConfig {
     /// A statement group is a violation once it has been executed more
     /// than this many times. Must be at least `1`.
@@ -96,6 +107,7 @@ pub struct QueryHoundConfig {
     /// [`QueryHoundBuilder::ignore_statement_regex`], which compiles and
     /// validates each pattern once, in `.build()`.
     #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
     pub ignored_regex_patterns: Vec<IgnoredRegexPattern>,
     /// The maximum number of queries collected per scope. Must be at
     /// least `1`. Once reached, further queries in that scope are not
@@ -117,7 +129,11 @@ impl Default for QueryHoundConfig {
 }
 
 /// An invalid [`QueryHoundConfig`] was supplied to [`QueryHoundBuilder::build`].
+///
+/// Marked `#[non_exhaustive]`: future releases may add new validation
+/// errors, so `match`es on it outside this crate need a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// [`QueryHoundConfig::repetition_threshold`] was `0`.
     #[error("repetition_threshold must be at least 1, got 0")]
@@ -128,6 +144,7 @@ pub enum ConfigError {
     /// A pattern passed to
     /// [`QueryHoundBuilder::ignore_statement_regex`] failed to compile.
     #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
     #[error("invalid ignore regex {pattern:?}: {message}")]
     InvalidIgnoreRegex {
         /// The regex source text that failed to compile.
@@ -203,6 +220,7 @@ impl QueryHoundBuilder {
     ///
     /// Requires the `regex` crate feature.
     #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
     pub fn ignore_statement_regex(mut self, pattern: impl Into<String>) -> Self {
         self.pending_regex_patterns.push(pattern.into());
         self

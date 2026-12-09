@@ -7,6 +7,13 @@
 //! scope gets its own entry with its own lock, so concurrent scopes never
 //! contend with each other beyond the brief map lookup needed to find that
 //! entry.
+//!
+//! The one piece of process-wide state is [`NEXT_SCOPE_ID`], a plain
+//! counter that makes every [`ScopeId`] unique across *all* registries in
+//! the process. That uniqueness is what lets several independent
+//! `QueryHound` instances share one `tracing` subscriber: each layer can
+//! tell its own scope spans apart from another instance's simply by asking
+//! its own registry whether it knows the id.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,7 +35,16 @@ pub(crate) const SCOPE_SPAN_TARGET: &str = "queryhound::scope";
 /// part of the public API.
 pub(crate) const SCOPE_ID_FIELD: &str = "queryhound.scope_id";
 
-/// Uniquely identifies one active scope within a [`ScopeRegistry`].
+/// The source of every [`ScopeId`] in the process.
+///
+/// Deliberately global rather than per-registry: if two `QueryHound`
+/// instances (and therefore two registries) handed out ids from their own
+/// counters, both would start at `0`, and one instance's layer would
+/// mistake the other instance's scope span for one of its own.
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Uniquely identifies one scope within the whole process (not merely
+/// within one [`ScopeRegistry`]; see [`NEXT_SCOPE_ID`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ScopeId(u64);
 
@@ -44,7 +60,9 @@ impl ScopeId {
 
 struct Collector {
     events: Vec<QueryEvent>,
-    truncated: bool,
+    /// How many queries arrived after `maximum_queries_per_scope` was
+    /// reached and were therefore not kept. Non-zero means truncated.
+    dropped: usize,
 }
 
 struct ScopeState {
@@ -61,7 +79,6 @@ struct ScopeState {
 /// while recording or formatting a query, so concurrent scopes do not
 /// serialize on each other.
 pub(crate) struct ScopeRegistry {
-    next_id: AtomicU64,
     scopes: Mutex<HashMap<ScopeId, Arc<ScopeState>>>,
 }
 
@@ -77,19 +94,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl ScopeRegistry {
     pub(crate) fn new() -> Self {
         Self {
-            next_id: AtomicU64::new(0),
             scopes: Mutex::new(HashMap::new()),
         }
     }
 
     fn begin(&self, name: String, config: QueryHoundConfig) -> ScopeId {
-        let id = ScopeId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = ScopeId(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed));
         let state = Arc::new(ScopeState {
             name,
             config,
             collector: Mutex::new(Collector {
                 events: Vec::new(),
-                truncated: false,
+                dropped: 0,
             }),
         });
         lock(&self.scopes).insert(id, state);
@@ -108,13 +124,21 @@ impl ScopeRegistry {
         if collector.events.len() < state.config.maximum_queries_per_scope {
             collector.events.push(event);
         } else {
-            collector.truncated = true;
+            collector.dropped = collector.dropped.saturating_add(1);
         }
     }
 
+    /// Returns `true` if `id` is a currently active scope of *this*
+    /// registry. A scope span created by a different `QueryHound` instance
+    /// sharing the same subscriber is never active here, since scope ids
+    /// are unique process-wide.
+    pub(crate) fn contains(&self, id: ScopeId) -> bool {
+        lock(&self.scopes).contains_key(&id)
+    }
+
     /// Removes the scope and returns its collected data, if it was still
-    /// present.
-    fn end(&self, id: ScopeId) -> Option<(String, QueryHoundConfig, Vec<QueryEvent>, bool)> {
+    /// present: `(name, config, kept events, dropped query count)`.
+    fn end(&self, id: ScopeId) -> Option<(String, QueryHoundConfig, Vec<QueryEvent>, usize)> {
         let state = lock(&self.scopes).remove(&id)?;
         let mut collector = lock(&state.collector);
         let events = std::mem::take(&mut collector.events);
@@ -122,7 +146,7 @@ impl ScopeRegistry {
             state.name.clone(),
             state.config.clone(),
             events,
-            collector.truncated,
+            collector.dropped,
         ))
     }
 
@@ -142,6 +166,15 @@ impl ScopeRegistry {
     /// `cfg(test)`.
     fn active_scope_count(&self) -> usize {
         lock(&self.scopes).len()
+    }
+
+    /// Test-only diagnostic: the id of this registry's single active
+    /// scope. Lets unit tests record directly against the scope a
+    /// `.run(...)` call started without threading the id out of `run`.
+    fn sole_active_scope(&self) -> ScopeId {
+        let scopes = lock(&self.scopes);
+        assert_eq!(scopes.len(), 1, "expected exactly one active scope");
+        *scopes.keys().next().expect("length checked above")
     }
 }
 
@@ -361,9 +394,14 @@ impl ScopeBuilder<'_> {
     /// guaranteed by an internal RAII guard whose `Drop` implementation
     /// unregisters the scope, not merely by code placed after the
     /// `.await`; the guard's `Drop` impl cannot itself panic.
+    ///
+    /// `future` does not need to be `Send`: the returned future is `Send`
+    /// exactly when `future` is, so this works equally inside
+    /// `tokio::spawn` and with `!Send` futures (for example, on a
+    /// `tokio::task::LocalSet`).
     pub async fn run<F, T>(self, future: F) -> ScopedOutput<T>
     where
-        F: Future<Output = T> + Send,
+        F: Future<Output = T>,
     {
         let ScopeBuilder {
             hound,
@@ -401,12 +439,13 @@ impl ScopeBuilder<'_> {
 
         let output = future.instrument(span).await;
 
-        let (name, config, events, truncated) = registry
-            .end(scope_id)
-            .unwrap_or((name, config, Vec::new(), false));
+        let (name, config, events, dropped) =
+            registry
+                .end(scope_id)
+                .unwrap_or((name, config, Vec::new(), 0));
         drop(guard);
 
-        let report = detector::build_report(name, &config, events, truncated);
+        let report = detector::build_report(name, &config, events, dropped);
         ScopedOutput { output, report }
     }
 }
@@ -422,6 +461,17 @@ mod tests {
         let b = registry.begin("b".to_owned(), QueryHoundConfig::default());
         assert_ne!(a, b);
         assert!(b.as_u64() > a.as_u64());
+    }
+
+    #[test]
+    fn scope_ids_are_unique_across_registries() {
+        let a = ScopeRegistry::new();
+        let b = ScopeRegistry::new();
+        let id_a = a.begin("a".to_owned(), QueryHoundConfig::default());
+        let id_b = b.begin("b".to_owned(), QueryHoundConfig::default());
+        assert_ne!(id_a, id_b);
+        assert!(a.contains(id_a) && !a.contains(id_b));
+        assert!(b.contains(id_b) && !b.contains(id_a));
     }
 
     #[test]
@@ -455,10 +505,10 @@ mod tests {
             },
         );
 
-        let (name, _config, events, truncated) = registry.end(id).expect("scope was active");
+        let (name, _config, events, dropped) = registry.end(id).expect("scope was active");
         assert_eq!(name, "scope");
         assert_eq!(events.len(), 1);
-        assert!(!truncated);
+        assert_eq!(dropped, 0);
 
         assert!(registry.end(id).is_none());
     }
@@ -485,9 +535,9 @@ mod tests {
             );
         }
 
-        let (_, _, events, truncated) = registry.end(id).expect("scope was active");
+        let (_, _, events, dropped) = registry.end(id).expect("scope was active");
         assert_eq!(events.len(), 2);
-        assert!(truncated);
+        assert_eq!(dropped, 3);
     }
 
     #[tokio::test]
@@ -512,11 +562,7 @@ mod tests {
             .repetition_threshold(10)
             .run(async {
                 let registry = &queryhound.registry;
-                // The first scope started on a fresh registry is always
-                // `ScopeId(0)` (see `scope_ids_are_unique_and_increasing`
-                // above), so this test can record directly against it
-                // without threading the id out of `run` itself.
-                let scope_id = ScopeId::from_u64(0);
+                let scope_id = registry.sole_active_scope();
                 for _ in 0..5 {
                     registry.record(
                         scope_id,
@@ -549,11 +595,7 @@ mod tests {
             .scope("plain scope")
             .run(async {
                 let registry = &queryhound.registry;
-                // The first scope started on a fresh registry is always
-                // `ScopeId(0)` (see `scope_ids_are_unique_and_increasing`
-                // above), so this test can record directly against it
-                // without threading the id out of `run` itself.
-                let scope_id = ScopeId::from_u64(0);
+                let scope_id = registry.sole_active_scope();
                 for _ in 0..5 {
                     registry.record(
                         scope_id,
@@ -586,7 +628,7 @@ mod tests {
             .repetition_threshold(0)
             .run(async {
                 let registry = &queryhound.registry;
-                let scope_id = ScopeId::from_u64(0);
+                let scope_id = registry.sole_active_scope();
                 for _ in 0..2 {
                     registry.record(
                         scope_id,
@@ -607,6 +649,22 @@ mod tests {
             "a threshold override of 0 must be clamped to 1, not silently ignored"
         );
         assert_eq!(scoped.report.violations[0].threshold, 1);
+    }
+
+    #[tokio::test]
+    async fn run_accepts_a_non_send_future() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .build()
+            .expect("default config is valid");
+        let shared = std::rc::Rc::new(7);
+        let scoped = queryhound
+            .scope("non-send")
+            .run(async {
+                tokio::task::yield_now().await;
+                *shared
+            })
+            .await;
+        assert_eq!(scoped.output, 7);
     }
 
     #[tokio::test]

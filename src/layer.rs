@@ -15,7 +15,12 @@ use crate::scope::{SCOPE_ID_FIELD, SCOPE_SPAN_TARGET, ScopeId, ScopeRegistry};
 /// Stored in a QueryHound scope span's extensions so [`QueryHoundLayer`]
 /// can find the nearest active scope for any given event by walking up the
 /// event's span scope, leaf to root, looking for the first span that
-/// carries one of these.
+/// carries one of these *and* belongs to that layer's own registry.
+///
+/// When several `QueryHoundLayer`s share one subscriber, every one of them
+/// sees the same scope span in `on_new_span` and derives the same marker
+/// from it (scope ids are unique process-wide), so only the first layer to
+/// get there inserts it; the rest find it already present.
 struct ScopeMarker(ScopeId);
 
 /// A [`tracing_subscriber::Layer`] that observes SQLx's `sqlx::query`
@@ -84,8 +89,14 @@ where
         attrs.record(&mut visitor);
 
         if let (Some(scope_id), Some(span)) = (visitor.scope_id, ctx.span(id)) {
-            span.extensions_mut()
-                .insert(ScopeMarker(ScopeId::from_u64(scope_id)));
+            let mut extensions = span.extensions_mut();
+            // `ExtensionsMut::insert` panics if a value of this type is
+            // already present, which is exactly what happens when another
+            // `QueryHoundLayer` in the same subscriber has already marked
+            // this span. Its marker carries the same id, so keep it.
+            if extensions.get_mut::<ScopeMarker>().is_none() {
+                extensions.insert(ScopeMarker(ScopeId::from_u64(scope_id)));
+            }
         }
     }
 
@@ -100,7 +111,7 @@ where
             return;
         }
 
-        let Some(scope_id) = nearest_scope(&ctx, event) else {
+        let Some(scope_id) = nearest_scope(&ctx, event, &self.registry) else {
             return;
         };
 
@@ -112,16 +123,30 @@ where
     }
 }
 
-/// Finds the innermost active QueryHound scope for `event`, if any, by
-/// walking its span scope from leaf to root.
-fn nearest_scope<S>(ctx: &Context<'_, S>, event: &tracing::Event<'_>) -> Option<ScopeId>
+/// Finds the innermost active scope *of `registry`* for `event`, if any,
+/// by walking its span scope from leaf to root.
+///
+/// Scope spans that belong to a different `QueryHound` instance sharing
+/// the same subscriber are skipped rather than treated as the nearest
+/// scope: each instance attributes queries independently of the others.
+fn nearest_scope<S>(
+    ctx: &Context<'_, S>,
+    event: &tracing::Event<'_>,
+    registry: &ScopeRegistry,
+) -> Option<ScopeId>
 where
     S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     let scope = ctx.event_scope(event)?;
     for span in scope {
-        if let Some(marker) = span.extensions().get::<ScopeMarker>() {
-            return Some(marker.0);
+        let marker = span
+            .extensions()
+            .get::<ScopeMarker>()
+            .map(|marker| marker.0);
+        if let Some(scope_id) = marker {
+            if registry.contains(scope_id) {
+                return Some(scope_id);
+            }
         }
     }
     None

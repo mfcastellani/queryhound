@@ -1,5 +1,6 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! QueryHound detects probable N+1 database query patterns in
 //! applications that use [SQLx](https://docs.rs/sqlx) and
 //! [`tracing`](https://docs.rs/tracing).
@@ -110,6 +111,14 @@
 //! example. This is fixed MVP behavior; there is no configuration to
 //! change nested-scope propagation.
 //!
+//! # Multiple instances
+//!
+//! Several independent [`QueryHound`] instances may install their layers in
+//! the same subscriber. Each one records queries only into its own scopes
+//! and ignores the others' scope spans entirely, so the nearest-scope rule
+//! above applies among the scopes of one instance. See
+//! `tests/multiple_instances.rs`.
+//!
 //! # Spawned tasks
 //!
 //! A bare `tokio::spawn` does not inherit the ambient tracing span, so
@@ -174,15 +183,16 @@
 //!
 //! # SQLx compatibility
 //!
-//! QueryHound 0.1.x is tested against SQLx 0.8.x.
+//! QueryHound 0.3.x is tested against SQLx 0.8.x and 0.9.x.
 //!
 //! QueryHound observes SQLx tracing events and does not depend directly on
 //! SQLx public types. Changes to SQLx's tracing targets or field names may
 //! require a QueryHound compatibility update.
 //!
-//! | QueryHound | Tested SQLx | Status    |
-//! |------------|-------------|-----------|
-//! | 0.1.x      | 0.8.6       | Supported |
+//! | QueryHound  | Tested SQLx  | Status     |
+//! |-------------|--------------|------------|
+//! | 0.3.x       | 0.8.6, 0.9.1 | Supported  |
+//! | 0.1.x–0.2.x | 0.8.6        | Superseded |
 //!
 //! It reads the `sqlx::query` tracing target and the `db.statement`,
 //! `summary`, `rows_affected`, `rows_returned`, and `elapsed_secs` fields
@@ -198,8 +208,17 @@ mod layer;
 mod report;
 mod scope;
 
+#[cfg(feature = "regex")]
+#[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+pub use config::IgnoredRegexPattern;
 pub use config::{ConfigError, QueryHoundBuilder, QueryHoundConfig};
 pub use event::QueryEvent;
 pub use layer::QueryHoundLayer;
 pub use report::{QueryGroup, QueryReport, QueryViolation, QueryViolationError, ViolationKind};
 pub use scope::{QueryHound, ScopeBuilder, ScopedOutput};
+
+/// Compiles and runs the README's code examples as doctests, so they cannot
+/// silently drift from the real API. Exists only under `cargo test`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

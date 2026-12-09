@@ -49,7 +49,7 @@ say, 3 would report a violation: the child `SELECT` runs 200 times.
 
 ```toml
 [dependencies]
-queryhound = "0.1"
+queryhound = "0.3"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
@@ -78,7 +78,6 @@ tracing_subscriber::registry()
     .with(tracing_subscriber::fmt::layer()) // your normal logging, optional
     .try_init()
     .expect("no subscriber has been installed yet");
-# let _ = queryhound;
 ```
 
 **Important: install the layer as part of the *global* default subscriber**
@@ -103,10 +102,12 @@ as shown above. Don't hide or silently ignore the `Result` those
 installation calls return in your own code, either: a failed
 initialization means QueryHound is not observing anything, silently.
 
-QueryHound keeps no global mutable state of its own: `QueryHound` and
+QueryHound keeps no global collector of its own: `QueryHound` and
 `QueryHoundLayer` share an `Arc`-based registry created once by
-`QueryHound::builder().build()`. Installing the *subscriber* globally is a
-`tracing` requirement, not a QueryHound one.
+`QueryHound::builder().build()`. (The only process-wide state is an atomic
+counter that gives every scope a unique id; see
+[Multiple QueryHound instances](#multiple-queryhound-instances).) Installing
+the *subscriber* globally is a `tracing` requirement, not a QueryHound one.
 
 ### Composing with other layers and filters
 
@@ -138,8 +139,38 @@ tracing_subscriber::registry()
     .with(tracing_subscriber::fmt::layer().with_filter(LevelFilter::INFO)) // console stays quiet
     .try_init()
     .expect("no subscriber has been installed yet");
-# let _ = queryhound;
 ```
+
+### Multiple QueryHound instances
+
+Several independent `QueryHound` instances can have their layers installed
+in the same subscriber -- for example, a library and the application that
+uses it both relying on QueryHound:
+
+```rust,no_run
+use queryhound::QueryHound;
+use tracing_subscriber::prelude::*;
+
+let (app_hound, app_layer) = QueryHound::builder().build().expect("valid configuration");
+let (lib_hound, lib_layer) = QueryHound::builder()
+    .repetition_threshold(10)
+    .build()
+    .expect("valid configuration");
+
+tracing_subscriber::registry()
+    .with(app_layer)
+    .with(lib_layer)
+    .try_init()
+    .expect("no subscriber has been installed yet");
+```
+
+Each instance only ever records queries into *its own* scopes, and
+instances never interfere with each other: if a scope from one instance is
+nested inside a scope from another, both see the queries that run inside
+it, each according to its own configuration. The
+[nested-scope rule](#nested-scopes) (a query belongs only to the nearest
+scope) applies among the scopes of one instance. (Before 0.3.0, installing
+two layers in one subscriber panicked as soon as a scope started.)
 
 ## Test usage
 
@@ -191,7 +222,6 @@ runtime.
 use queryhound::QueryHound;
 use tracing_subscriber::prelude::*;
 
-# async fn load_users_and_orders() -> Result<Vec<u32>, Box<dyn std::error::Error>> { Ok(Vec::new()) }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (queryhound, layer) = QueryHound::builder()
@@ -212,9 +242,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     scoped.report.assert_clean();
     let users = scoped.output?;
-    # let _ = users;
+    println!("loaded {} users", users.len());
 
     Ok(())
+}
+
+async fn load_users_and_orders() -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    // ...your SQLx queries...
+    Ok(Vec::new())
 }
 ```
 
@@ -309,7 +344,7 @@ scenario.
 | `select_only` | `true` | When `true`, only `SELECT`-classified statements are tracked in `QueryReport::groups` at all. When `false`, every statement type is tracked for visibility -- but violations are, in either case, only ever raised for `SELECT`-classified statements; repeated-statement detection is a SELECT-only heuristic regardless of this flag. |
 | `ignored_patterns` | `[]` | Substrings matched against each statement's *canonical* form (see below). Any match excludes that statement from grouping and violations entirely (it is still counted in `total_queries`). |
 | `ignored_regex_patterns` | `[]` | Regexes matched against each statement's *canonical* form, in addition to (not instead of) `ignored_patterns`. Requires the `regex` crate feature; see [Regex-based ignore patterns](#regex-based-ignore-patterns). |
-| `maximum_queries_per_scope` | `10,000` | Caps how many queries one scope collects. Once reached, further queries in that scope are dropped, the report is marked `truncated`, and a single `QueryLimitExceeded` violation is added. Must be at least `1`. |
+| `maximum_queries_per_scope` | `10,000` | Caps how many queries one scope collects. Once reached, further queries in that scope are not analyzed, the report is marked `truncated`, and a single `QueryLimitExceeded` violation is added. `total_queries` still counts every query the scope observed, including the ones past the limit. Must be at least `1`. |
 
 ```rust
 use queryhound::QueryHound;
@@ -321,11 +356,12 @@ let (queryhound, layer) = QueryHound::builder()
     .maximum_queries_per_scope(10_000)
     .build()
     .expect("default configuration is always valid");
-# let _ = (queryhound, layer);
 ```
 
 Invalid configuration (a `repetition_threshold` or `maximum_queries_per_scope`
 of `0`) is rejected by `.build()` with a `ConfigError`, never a panic.
+`QueryHoundConfig` is only ever built through this builder; read it back
+with `QueryHound::config()`.
 
 ### Regex-based ignore patterns
 
@@ -334,7 +370,7 @@ to the always-available substring matching:
 
 ```toml
 [dependencies]
-queryhound = { version = "0.1", features = ["regex"] }
+queryhound = { version = "0.3", features = ["regex"] }
 ```
 
 ```rust,ignore
@@ -482,8 +518,6 @@ will surface in a report.
   [Row-count semantics](#row-count-semantics): `rows_affected` and
   `rows_returned` are independent, driver-dependent metadata, never
   combined or used for detection.
-- **Substring-only ignore rules.** No regex support in this MVP (see
-  [Roadmap](#roadmap)).
 - **Detached spawned work needs explicit instrumentation** (see
   [Spawned-task tracing guidance](#spawned-task-tracing-guidance)).
 - **A narrow window on cancellation.** If a scope's future is cancelled at
@@ -569,9 +603,12 @@ is created fresh inside that task, exactly like any other top-level call.
 
 ## Supported SQLx version
 
-QueryHound's tracing layer was written against, and its integration tests
-run against, **`sqlx` / `sqlx-core` 0.8.x** (verified with `sqlx-core`
-0.8.6). Before writing the layer, `sqlx-core`'s `QueryLogger::finish`
+QueryHound's tracing layer was written against **`sqlx` / `sqlx-core`
+0.8.x** (verified with `sqlx-core` 0.8.6) and has since been verified
+against **0.9.x** (`sqlx-core` 0.9.1), whose `QueryLogger::finish` emits
+exactly the same event: same target, same fields, recorded the same way.
+The integration tests run against 0.9.x by default, and CI also runs them
+against 0.8.x. Before writing the layer, `sqlx-core`'s `QueryLogger::finish`
 (`sqlx-core/src/logger.rs`) was read directly, and its actual output was
 captured with a custom `tracing::field::Visit` against a real in-memory
 SQLite database (not inferred from blog posts or older SQLx versions).
@@ -598,8 +635,8 @@ Verified facts:
   (`record_debug`) and a `message` (also via `record_debug`, since it comes
   from a literal-string macro argument); QueryHound ignores both.
 - **`sqlx-sqlite` runs each connection on a dedicated background OS
-  thread** (`sqlx-sqlite/src/connection/worker.rs`), since SQLite's C API
-  is blocking. This is why a *global* default subscriber is required (see
+  thread** (`sqlx-sqlite/src/connection/worker.rs`, in both 0.8.x and
+  0.9.x), since SQLite's C API is blocking. This is why a *global* default subscriber is required (see
   [Tracing subscriber setup](#tracing-subscriber-setup)).
 
 All of the field-name knowledge above is confined to a single internal
@@ -622,20 +659,28 @@ deployment needs extra confidence for your specific driver version.
 
 ## Compatibility policy
 
-QueryHound 0.1.x is tested against SQLx 0.8.x.
+QueryHound 0.3.x is tested against SQLx 0.8.x and 0.9.x.
 
 QueryHound observes SQLx tracing events and does not depend directly on
 SQLx public types. Changes to SQLx tracing targets or field names may
 require a QueryHound compatibility update.
 
-| QueryHound | Tested SQLx | Status    |
-|------------|-------------|-----------|
-| 0.1.x      | 0.8.6       | Supported |
+| QueryHound  | Tested SQLx  | Status      |
+|-------------|--------------|-------------|
+| 0.3.x       | 0.8.6, 0.9.1 | Supported   |
+| 0.1.x–0.2.x | 0.8.6        | Superseded  |
 
 QueryHound does not claim support for SQLx versions that were not tested.
-This is an unreleased `0.1.0` MVP: names, defaults, and the exact `Display`
-wording of reports may still change without a major version bump before
-`1.0`. The verified SQLx compatibility facts above are re-checked whenever
+Before `1.0`, a minor release (`0.x` → `0.y`) may contain breaking changes,
+always listed in the [changelog](CHANGELOG.md); names, defaults, and the
+exact `Display` wording of reports may still change. Report, configuration,
+and error types are `#[non_exhaustive]`, so new fields, violation kinds,
+and configuration errors can be added in a patch or minor release without
+breaking your code.
+
+QueryHound's minimum supported Rust version (MSRV) is **1.85**. That
+applies to the library itself; its own test suite uses SQLx 0.9, which
+needs a newer compiler. The verified SQLx compatibility facts above are re-checked whenever
 the `sqlx` dev-dependency version is upgraded; a change to SQLx's tracing
 event shape that breaks compatibility will be called out in the changelog.
 
@@ -654,9 +699,10 @@ event shape that breaks compatibility will be called out in the changelog.
   list and `src/event.rs` for the extraction code. Statement text itself
   *is* captured verbatim, so dynamically interpolated SQL literals can
   still appear in reports -- see [SQL privacy](#sql-privacy).
-- **No global mutable state.** `QueryHound` and `QueryHoundLayer` share an
+- **No global collector.** `QueryHound` and `QueryHoundLayer` share an
   `Arc`-based registry created once per `.build()` call; there is no
-  process-wide `static` collector.
+  process-wide `static` collector. The only process-wide state is an
+  atomic counter that keeps scope ids unique across instances.
 - **Concurrency-safe by construction.** Each scope owns its own
   `Mutex`-protected collector; the shared registry's own lock is only ever
   held for a short map lookup/insert/remove, never while recording or
@@ -698,11 +744,6 @@ Explicitly **not** planned, per this project's design goals: automatic
 eager-loading recommendations, query-plan/`EXPLAIN` inspection, PostgreSQL
 wire-protocol interception, database proxies, procedural macros, automatic
 subscriber installation, and OpenTelemetry/Prometheus/Sentry exporters.
-
-## Package metadata before publishing
-
-`Cargo.toml`'s `repository` field points to
-[`https://github.com/mfcastellani/queryhound`](https://github.com/mfcastellani/queryhound).
 
 ## License
 

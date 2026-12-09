@@ -14,7 +14,10 @@
 //! The field names below were verified against `sqlx-core` 0.8.6's
 //! `QueryLogger::finish` (`sqlx-core/src/logger.rs`), and confirmed by
 //! capturing real events emitted by `sqlx` 0.8.6 against an in-memory
-//! SQLite database. See the README for the full compatibility notes.
+//! SQLite database. `sqlx-core` 0.9.1's `QueryLogger::finish` was later
+//! compared against it and emits exactly the same event, and the real-SQLx
+//! integration tests pass against both. See the README for the full
+//! compatibility notes.
 //!
 //! SQLx emits one event per completed query (successful or not, since the
 //! logger records on `Drop`) at target `"sqlx::query"`, at `DEBUG` by
@@ -47,7 +50,7 @@ use tracing::field::{Field, Visit};
 
 /// The `tracing` target SQLx uses for completed-query events, as emitted by
 /// `sqlx-core`'s internal `QueryLogger` (verified against `sqlx-core`
-/// 0.8.x). Statements are logged at `DEBUG` by default, or `WARN` when they
+/// 0.8.x and 0.9.x). Statements are logged at `DEBUG` by default, or `WARN` when they
 /// exceed the configured slow-statement duration; QueryHound does not
 /// filter by level, only by target.
 pub(crate) const SQLX_QUERY_TARGET: &str = "sqlx::query";
@@ -60,22 +63,10 @@ pub(crate) const SQLX_QUERY_TARGET: &str = "sqlx::query";
 /// tracing event — see the crate-level documentation for QueryHound's
 /// privacy stance.
 ///
-/// # Examples
-///
-/// ```
-/// use queryhound::QueryEvent;
-/// use std::time::Duration;
-///
-/// let event = QueryEvent {
-///     statement: "SELECT * FROM users WHERE id = $1".to_owned(),
-///     summary: Some("SELECT * FROM users".to_owned()),
-///     rows_affected: Some(0),
-///     rows_returned: Some(1),
-///     elapsed: Some(Duration::from_micros(120)),
-/// };
-/// assert_eq!(event.rows_returned, Some(1));
-/// ```
+/// Only QueryHound constructs these; the struct is `#[non_exhaustive]` so
+/// new fields can be added without a breaking change.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct QueryEvent {
     /// The full SQL text of the statement, as recorded by SQLx.
     pub statement: String,

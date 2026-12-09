@@ -1,6 +1,6 @@
 [package]
 name = "queryhound"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 authors = ["Marcelo Castellani"]
 rust-version = "1.85"
@@ -19,7 +19,14 @@ regex = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
-sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio"] }
 
 [features]
 regex = ["dep:regex"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }

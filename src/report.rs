@@ -4,7 +4,11 @@ use std::fmt;
 use std::time::Duration;
 
 /// The kind of problem a [`QueryViolation`] describes.
+///
+/// Marked `#[non_exhaustive]`: future releases may add new kinds of
+/// violation, so `match`es on it outside this crate need a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ViolationKind {
     /// A statement classified as a `SELECT` (or a read-only `WITH ...
     /// SELECT`) was executed more times than
@@ -19,7 +23,11 @@ pub enum ViolationKind {
 }
 
 /// A single detected problem within a scope.
+///
+/// Only QueryHound constructs these; the struct is `#[non_exhaustive]` so
+/// new fields can be added without a breaking change.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct QueryViolation {
     /// The kind of problem detected.
     pub kind: ViolationKind,
@@ -28,7 +36,8 @@ pub struct QueryViolation {
     pub statement: String,
     /// How many times the statement was executed (for
     /// [`ViolationKind::QueryLimitExceeded`], this is the number of
-    /// queries recorded before the limit was reached).
+    /// queries recorded, and therefore analyzed, before the limit was
+    /// reached; [`QueryReport::total_queries`] holds the real total).
     pub executions: usize,
     /// The configured limit that was exceeded.
     pub threshold: usize,
@@ -47,7 +56,11 @@ pub struct QueryViolation {
 /// (`SELECT id FROM items` was observed reporting `rows_affected = 1`,
 /// `rows_returned = 5`). Neither field is used to classify a statement or
 /// as evidence of an N+1 pattern; only repeated *execution count* is.
+///
+/// Only QueryHound constructs these; the struct is `#[non_exhaustive]` so
+/// new fields can be added without a breaking change.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct QueryGroup {
     /// The canonical form of the statement, used as the grouping key. See
     /// [`crate::fingerprint::canonicalize`].
@@ -82,31 +95,34 @@ pub struct QueryGroup {
 /// A report is always produced, whether or not any violations were found.
 /// Use [`QueryReport::assert_clean`] in tests, or
 /// [`QueryReport::into_result`] when you want an [`Err`] instead of a
-/// panic.
+/// panic. Reports are only ever built by
+/// [`ScopeBuilder::run`](crate::ScopeBuilder::run); the struct is
+/// `#[non_exhaustive]` so new fields can be added without a breaking
+/// change.
 ///
 /// # Examples
 ///
 /// ```
-/// use queryhound::QueryReport;
+/// use queryhound::QueryHound;
 ///
-/// let report = QueryReport {
-///     scope_name: "example".to_owned(),
-///     total_queries: 1,
-///     groups: Vec::new(),
-///     violations: Vec::new(),
-///     truncated: false,
-/// };
+/// # async fn run() {
+/// let (queryhound, _layer) = QueryHound::builder().build().unwrap();
+/// let report = queryhound.scope("example").run(async {}).await.report;
 ///
 /// assert!(report.is_clean());
 /// report.assert_clean();
+/// # }
 /// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct QueryReport {
     /// The human-readable name given to
     /// [`QueryHound::scope`](crate::QueryHound::scope).
     pub scope_name: String,
     /// The total number of queries observed in the scope, regardless of
-    /// statement type or ignore rules.
+    /// statement type or ignore rules. When the report is
+    /// [`truncated`](Self::truncated), this still counts the queries that
+    /// arrived after the limit and were therefore not analyzed.
     pub total_queries: usize,
     /// One entry per distinct canonical statement that was tracked (that
     /// is, not excluded by an ignore rule or by
@@ -211,8 +227,8 @@ impl fmt::Display for QueryReport {
                 ViolationKind::QueryLimitExceeded => {
                     writeln!(
                         f,
-                        "Query limit exceeded: {} queries were recorded before the configured maximum of {} was reached; the report may be incomplete.",
-                        violation.executions, violation.threshold
+                        "Query limit exceeded: only the first {} of {} queries were analyzed (configured maximum: {}); the report is incomplete.",
+                        violation.executions, self.total_queries, violation.threshold
                     )?;
                 }
             }
@@ -326,6 +342,24 @@ mod tests {
         assert!(text.contains("total queries: 1"));
         assert!(text.contains("distinct statements: 0"));
         assert!(text.contains("repeated statement executions: 0"));
+    }
+
+    #[test]
+    fn display_reports_how_many_queries_a_truncated_scope_skipped() {
+        let mut report = clean_report();
+        report.total_queries = 12;
+        report.truncated = true;
+        report.violations.push(QueryViolation {
+            kind: ViolationKind::QueryLimitExceeded,
+            statement: String::new(),
+            executions: 10,
+            threshold: 10,
+        });
+        assert!(
+            report
+                .to_string()
+                .contains("only the first 10 of 12 queries were analyzed")
+        );
     }
 
     #[test]

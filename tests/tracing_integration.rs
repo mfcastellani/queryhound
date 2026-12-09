@@ -1,6 +1,6 @@
 //! Integration tests exercising [`QueryHoundLayer`] against synthetic
 //! `tracing` events shaped exactly like the ones SQLx emits (verified
-//! against `sqlx-core` 0.8.6; see the README and `src/event.rs` for the
+//! against `sqlx-core` 0.8.6 and 0.9.1; see the README and `src/event.rs` for the
 //! compatibility notes). These tests never touch a real database: they
 //! call `tracing::event!` directly with the same target and field names
 //! SQLx uses, which keeps them fast and lets them precisely control which

@@ -38,16 +38,18 @@ struct Accumulator {
 /// Builds a [`QueryReport`] from the raw events collected for one scope.
 ///
 /// `events` should contain every query the scope's collector accepted,
-/// in the order they were recorded. `truncated` indicates whether the
-/// collector stopped accepting further events because
-/// [`QueryHoundConfig::maximum_queries_per_scope`] was reached.
+/// in the order they were recorded. `dropped` is how many further queries
+/// the collector observed but did not keep because
+/// [`QueryHoundConfig::maximum_queries_per_scope`] had been reached; a
+/// non-zero value marks the report as truncated.
 pub(crate) fn build_report(
     scope_name: String,
     config: &QueryHoundConfig,
     events: Vec<QueryEvent>,
-    truncated: bool,
+    dropped: usize,
 ) -> QueryReport {
-    let total_queries = events.len();
+    let truncated = dropped > 0;
+    let total_queries = events.len().saturating_add(dropped);
 
     let mut order: Vec<String> = Vec::new();
     let mut accumulators: HashMap<String, Accumulator> = HashMap::new();
@@ -142,7 +144,10 @@ pub(crate) fn build_report(
             QueryViolation {
                 kind: ViolationKind::QueryLimitExceeded,
                 statement,
-                executions: config.maximum_queries_per_scope,
+                // The number of queries actually recorded (and analyzed)
+                // before the limit kicked in; always the configured
+                // maximum in practice.
+                executions: total_queries - dropped,
                 threshold: config.maximum_queries_per_scope,
             },
         ));
@@ -218,7 +223,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("SELECT * FROM users", 1),
-            false,
+            0,
         );
         assert!(report.is_clean());
         assert_eq!(report.total_queries, 1);
@@ -236,7 +241,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("SELECT * FROM users", 3),
-            false,
+            0,
         );
         assert!(report.is_clean());
     }
@@ -251,7 +256,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("SELECT * FROM users", 4),
-            false,
+            0,
         );
         assert!(!report.is_clean());
         assert_eq!(report.violations.len(), 1);
@@ -268,7 +273,7 @@ mod tests {
         };
         let mut all_events = events("SELECT * FROM users WHERE id = $1", 5);
         all_events.extend(events("SELECT * FROM orders WHERE user_id = $1", 10));
-        let report = build_report("scope".to_owned(), &config, all_events, false);
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
         assert_eq!(report.violations.len(), 2);
         // Ordered by executions descending.
         assert_eq!(report.violations[0].executions, 10);
@@ -285,7 +290,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("INSERT INTO logs (msg) VALUES ($1)", 10),
-            false,
+            0,
         );
         assert!(report.is_clean());
         assert!(report.groups.is_empty());
@@ -301,7 +306,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("UPDATE users SET seen = true", 10),
-            false,
+            0,
         );
         assert!(report.is_clean());
         assert!(report.groups.is_empty());
@@ -318,7 +323,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("INSERT INTO logs (msg) VALUES ($1)", 10),
-            false,
+            0,
         );
         assert!(
             report.is_clean(),
@@ -339,7 +344,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("SELECT * FROM users", 4),
-            false,
+            0,
         );
         assert!(!report.is_clean());
     }
@@ -355,7 +360,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("SELECT pg_advisory_lock(1)", 10),
-            false,
+            0,
         );
         assert!(report.is_clean());
         assert!(report.groups.is_empty());
@@ -379,7 +384,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("SELECT pg_advisory_lock(1)", 10),
-            false,
+            0,
         );
         assert!(report.is_clean());
         assert!(report.groups.is_empty());
@@ -403,7 +408,7 @@ mod tests {
             "scope".to_owned(),
             &config,
             events("SELECT * FROM users", 4),
-            false,
+            0,
         );
         assert!(!report.is_clean());
     }
@@ -411,14 +416,26 @@ mod tests {
     #[test]
     fn truncated_scope_adds_a_single_query_limit_violation() {
         let config = QueryHoundConfig::default();
-        let report = build_report("scope".to_owned(), &config, events("SELECT 1", 3), true);
+        let report = build_report("scope".to_owned(), &config, events("SELECT 1", 3), 2);
         let limit_violations: Vec<_> = report
             .violations
             .iter()
             .filter(|v| v.kind == ViolationKind::QueryLimitExceeded)
             .collect();
         assert_eq!(limit_violations.len(), 1);
+        assert_eq!(limit_violations[0].executions, 3);
         assert!(report.truncated);
+        // The two dropped queries still count toward the real total.
+        assert_eq!(report.total_queries, 5);
+    }
+
+    #[test]
+    fn untruncated_scope_has_no_query_limit_violation() {
+        let config = QueryHoundConfig::default();
+        let report = build_report("scope".to_owned(), &config, events("SELECT 1", 3), 0);
+        assert!(!report.truncated);
+        assert_eq!(report.total_queries, 3);
+        assert!(report.is_clean());
     }
 
     #[test]
@@ -428,7 +445,7 @@ mod tests {
         for (i, e) in evs.iter_mut().enumerate() {
             e.elapsed = Some(Duration::from_millis((i + 1) as u64));
         }
-        let report = build_report("scope".to_owned(), &config, evs, false);
+        let report = build_report("scope".to_owned(), &config, evs, 0);
         assert_eq!(
             report.groups[0].total_elapsed,
             Some(Duration::from_millis(6))
@@ -446,7 +463,7 @@ mod tests {
         for e in &mut evs {
             e.rows_returned = Some(2);
         }
-        let report = build_report("scope".to_owned(), &config, evs, false);
+        let report = build_report("scope".to_owned(), &config, evs, 0);
         assert_eq!(report.groups[0].total_rows_returned, Some(6));
     }
 
@@ -461,7 +478,7 @@ mod tests {
             e.rows_affected = Some(1);
             e.rows_returned = Some(5);
         }
-        let report = build_report("scope".to_owned(), &config, evs, false);
+        let report = build_report("scope".to_owned(), &config, evs, 0);
         assert_eq!(report.groups[0].total_rows_affected, Some(3));
         assert_eq!(report.groups[0].total_rows_returned, Some(15));
         assert_ne!(
@@ -476,7 +493,7 @@ mod tests {
         let mut evs = events("SELECT 1", 2);
         evs[0].rows_returned = Some(u64::MAX);
         evs[1].rows_returned = Some(10);
-        let report = build_report("scope".to_owned(), &config, evs, false);
+        let report = build_report("scope".to_owned(), &config, evs, 0);
         assert_eq!(report.groups[0].total_rows_returned, Some(u64::MAX));
     }
 
@@ -493,8 +510,8 @@ mod tests {
         let mut order_b = events("SELECT b", 5);
         order_b.extend(events("SELECT a", 5));
 
-        let report_a = build_report("scope".to_owned(), &config, order_a, false);
-        let report_b = build_report("scope".to_owned(), &config, order_b, false);
+        let report_a = build_report("scope".to_owned(), &config, order_a, 0);
+        let report_b = build_report("scope".to_owned(), &config, order_b, 0);
 
         let statements_a: Vec<_> = report_a
             .groups
@@ -526,7 +543,7 @@ mod tests {
                 "WITH recent AS (SELECT * FROM orders) SELECT * FROM recent",
                 4,
             ),
-            false,
+            0,
         );
         assert!(!report.is_clean());
     }
@@ -544,7 +561,7 @@ mod tests {
                 "WITH moved AS (DELETE FROM sessions WHERE expired RETURNING id) SELECT * FROM moved",
                 10,
             ),
-            false,
+            0,
         );
         assert!(report.is_clean());
     }
