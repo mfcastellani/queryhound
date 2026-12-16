@@ -9,8 +9,7 @@
 //! SQLite is used here purely so this test needs no external services or
 //! Docker. SQLx's query-completion tracing event is emitted by a single
 //! backend-agnostic `QueryLogger` shared by the SQLite, PostgreSQL, and
-//! MySQL drivers (see the README's "Verified SQLx compatibility" section
-//! and `src/event.rs`), so this test is representative of QueryHound's
+//! MySQL drivers (see `docs/guide/compatibility.md` and `src/event.rs`), so this test is representative of QueryHound's
 //! primary target -- PostgreSQL-style applications -- and not just an
 //! SQLite-specific code path.
 //!
@@ -25,7 +24,7 @@
 //! uses for synthetic, same-thread events) is therefore **not** visible to
 //! it. QueryHoundLayer must be installed as part of the process's *global*
 //! default subscriber for it to reliably observe real SQLx query events --
-//! see the README for the full explanation. Because a global default can
+//! see `docs/guide/setup.md` for the full explanation. Because a global default can
 //! only be installed once per process, every test in this file shares one
 //! `QueryHound` instance.
 
@@ -109,6 +108,7 @@ async fn detects_a_repeated_child_select_against_real_sqlite() {
 
     // Setup queries ran outside the scope and must not leak into it: one
     // initial SELECT plus five repeated child SELECTs.
+    assert!(report.observed, "the layer must see the scope: {report}");
     assert_eq!(report.total_queries, 6);
     assert_eq!(report.groups.len(), 2);
 
@@ -177,5 +177,6 @@ async fn a_single_query_per_row_batched_up_front_is_clean() {
         })
         .await;
 
+    assert!(scoped.report.observed, "{}", scoped.report);
     scoped.report.assert_clean();
 }

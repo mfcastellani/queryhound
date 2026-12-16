@@ -1,7 +1,7 @@
 //! Integration tests exercising [`QueryHoundLayer`] against synthetic
 //! `tracing` events shaped exactly like the ones SQLx emits (verified
-//! against `sqlx-core` 0.8.6 and 0.9.1; see the README and `src/event.rs` for the
-//! compatibility notes). These tests never touch a real database: they
+//! against `sqlx-core` 0.8.6 and 0.9.1; see `docs/guide/compatibility.md`
+//! and `src/event.rs` for the compatibility notes). These tests never touch a real database: they
 //! call `tracing::event!` directly with the same target and field names
 //! SQLx uses, which keeps them fast and lets them precisely control which
 //! events are emitted.
@@ -48,7 +48,7 @@ fn emit_slow_query(statement: &str) {
 /// each other even when run in parallel. Synthetic events are always
 /// emitted from the same thread that installs this override (unlike a real
 /// SQLx SQLite connection, which runs its own background thread -- see
-/// `tests/sqlx_integration.rs` and the README), so a thread-local override
+/// `tests/sqlx_integration.rs` and `docs/guide/setup.md`), so a thread-local override
 /// is sufficient here.
 fn install() -> (QueryHound, tracing::subscriber::DefaultGuard) {
     let (queryhound, layer) = QueryHound::builder()
@@ -436,5 +436,150 @@ async fn a_scoped_future_returning_an_application_error_still_produces_a_report(
     assert_eq!(scoped.report.total_queries, 1);
     assert_eq!(scoped.output, Err(AppError("something went wrong")));
 
+    drop(guard);
+}
+
+#[tracing::instrument]
+async fn load_orders_for(user_id: u32) {
+    emit_query("SELECT * FROM orders WHERE user_id = $1");
+}
+
+#[tokio::test]
+async fn violations_list_the_spans_the_query_ran_from() {
+    let (queryhound, guard) = install();
+
+    let scoped = queryhound
+        .scope("list users")
+        .run(async {
+            // Created inside the scope, so the scope span is its parent.
+            async {
+                for user_id in 0..4 {
+                    load_orders_for(user_id).await;
+                }
+                emit_query("SELECT * FROM orders WHERE user_id = $1");
+            }
+            .instrument(tracing::info_span!("list_users"))
+            .await;
+        })
+        .await;
+
+    let group = &scoped.report.groups[0];
+    assert_eq!(group.executions, 5);
+    assert_eq!(
+        group.origins,
+        vec![
+            "list_users > load_orders_for".to_owned(),
+            "list_users".to_owned()
+        ]
+    );
+    let text = scoped.report.to_string();
+    assert!(
+        text.contains("Executed from:\n  list_users > load_orders_for\n  list_users\n"),
+        "{text}"
+    );
+
+    drop(guard);
+}
+
+#[tokio::test]
+async fn origins_stop_at_the_scope_and_skip_nested_scope_spans() {
+    let (queryhound, guard) = install();
+
+    let scoped = queryhound
+        .scope("outer")
+        .run(async {
+            async {
+                // The inner scope ends before this query: its span is
+                // skipped, and the path stops at the outer scope.
+                let inner = queryhound.scope("inner").run(async {}).await;
+                assert!(inner.report.groups.is_empty());
+                emit_query("SELECT 1");
+            }
+            .instrument(tracing::info_span!("request"))
+            .await;
+        })
+        .instrument(tracing::info_span!("outside_the_scope"))
+        .await;
+
+    assert_eq!(scoped.report.groups[0].origins, vec!["request".to_owned()]);
+
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_scope_over_its_query_budget_is_not_clean() {
+    let (queryhound, guard) = install();
+
+    let scoped = queryhound
+        .scope("list users")
+        .query_budget(2)
+        .run(async {
+            emit_query("SELECT id FROM users");
+            emit_query("SELECT * FROM orders WHERE user_id = $1");
+            emit_query("SELECT * FROM orders WHERE user_id = $1");
+        })
+        .await;
+
+    assert_eq!(scoped.report.total_queries, 3);
+    assert!(!scoped.report.is_clean());
+    assert!(
+        scoped
+            .report
+            .to_string()
+            .contains("Query budget exceeded: the scope ran 3 queries; its budget is 2.")
+    );
+
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_scope_seen_by_its_layer_is_observed() {
+    let (queryhound, guard) = install();
+    let scoped = queryhound.scope("scope").run(async {}).await;
+    assert!(scoped.report.observed);
+    assert!(!scoped.report.to_string().contains("warning:"));
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_scope_without_its_layer_installed_is_not_observed() {
+    let (queryhound, _layer) = QueryHound::builder()
+        .build()
+        .expect("default configuration is valid");
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry());
+
+    let scoped = queryhound
+        .scope("scope")
+        .run(async { emit_query("SELECT 1") })
+        .await;
+
+    assert!(!scoped.report.observed);
+    assert_eq!(scoped.report.total_queries, 0);
+    assert!(scoped.report.to_string().starts_with(
+        "queryhound detected no probable N+1 queries in scope \"scope\"\n\nwarning: no QueryHoundLayer"
+    ));
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_filter_that_disables_the_scope_span_is_detected() {
+    use tracing_subscriber::filter::Targets;
+
+    let (queryhound, layer) = QueryHound::builder()
+        .build()
+        .expect("default configuration is valid");
+    // A global filter that only lets SQLx's events through also disables
+    // QueryHound's scope span, so nothing can be attributed.
+    let filter = Targets::new().with_target("sqlx::query", tracing::Level::DEBUG);
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(layer).with(filter));
+
+    let scoped = queryhound
+        .scope("scope")
+        .run(async { emit_query("SELECT 1") })
+        .await;
+
+    assert!(!scoped.report.observed);
+    assert_eq!(scoped.report.total_queries, 0);
     drop(guard);
 }

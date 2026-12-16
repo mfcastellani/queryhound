@@ -16,7 +16,8 @@
 //! capturing real events emitted by `sqlx` 0.8.6 against an in-memory
 //! SQLite database. `sqlx-core` 0.9.1's `QueryLogger::finish` was later
 //! compared against it and emits exactly the same event, and the real-SQLx
-//! integration tests pass against both. See the README for the full
+//! integration tests pass against both. See
+//! [`guide::compatibility`](crate::guide::compatibility) for the full
 //! compatibility notes.
 //!
 //! SQLx emits one event per completed query (successful or not, since the

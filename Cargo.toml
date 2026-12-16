@@ -1,6 +1,6 @@
 [package]
 name = "queryhound"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["Marcelo Castellani"]
 rust-version = "1.85"
@@ -12,12 +12,17 @@ keywords = ["sqlx", "database", "n-plus-one", "tracing", "testing"]
 categories = ["development-tools::testing", "database"]
 
 [dependencies]
-tracing = "0.1"
-tracing-subscriber = "0.3"
+# Only what the library needs, so dependents don't have to compile
+# `#[instrument]`'s proc macro, `fmt`, `ansi`, etc. because of QueryHound.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 thiserror = "2"
 regex = { version = "1", optional = true }
 
 [dev-dependencies]
+# Examples and tests use `#[tracing::instrument]` and the `fmt` layer.
+tracing = "0.1"
+tracing-subscriber = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio"] }
 

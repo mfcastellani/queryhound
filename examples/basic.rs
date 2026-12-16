@@ -6,13 +6,29 @@
 //!
 //! Demonstrates a clean scope and a scope that trips the repeated-SELECT
 //! heuristic, using an in-memory SQLite database so the example needs no
-//! external services. Also demonstrates that `.run(...)` preserves the
-//! scoped future's own output via [`queryhound::ScopedOutput`].
+//! external services. Also demonstrates:
+//!
+//! - that `.run(...)` preserves the scoped future's own output via
+//!   [`queryhound::ScopedOutput`];
+//! - query budgets (`.query_budget(n)`);
+//! - "Executed from" in reports, which lists the `tracing` spans a repeated
+//!   query ran under -- here, the `#[tracing::instrument]`-ed `load_user`.
 
 use queryhound::QueryHound;
 use sqlx::Row;
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
 use tracing_subscriber::prelude::*;
+
+/// Looks up one user. Instrumented, so QueryHound reports name it as the
+/// place a repeated query was executed from.
+#[tracing::instrument(skip(pool))]
+async fn load_user(pool: &SqlitePool, id: i64) {
+    sqlx::query("SELECT id, name FROM users WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .expect("query succeeds");
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // application owns composing and installing it. `QueryHoundLayer` is
     // installed here as part of the *global* default subscriber (`.init()`
     // sets the global default), which is required for it to reliably
-    // observe real SQLx events -- see the crate docs and README for why a
+    // observe real SQLx events -- see `queryhound::guide::setup` for why a
     // thread-local override is not sufficient.
     tracing_subscriber::registry()
         .with(layer)
@@ -49,11 +65,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
     }
 
-    // A clean scope: one query fetching everything it needs up front. Its
-    // future returns the user count, demonstrating that `.run(...)`
-    // preserves that output in `ScopedOutput::output` alongside the report.
+    // A clean scope: one query fetching everything it needs up front, well
+    // within its budget of one query. Its future returns the user count,
+    // demonstrating that `.run(...)` preserves that output in
+    // `ScopedOutput::output` alongside the report.
     let scoped = queryhound
         .scope("list user names")
+        .query_budget(1)
         .run(async {
             let rows = sqlx::query("SELECT id, name FROM users")
                 .fetch_all(&pool)
@@ -64,12 +82,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     println!("--- clean scope ---\n{}\n", scoped.report);
     println!("scope output (user count): {}\n", scoped.output);
+    // `observed` guards against a vacuously clean report: it is `false` if
+    // the layer never saw the scope (not installed, or filtered out).
+    assert!(scoped.report.observed, "{}", scoped.report);
     scoped.report.assert_clean();
 
     // A scope with an N+1 pattern: one query to list users, then one
-    // additional query per user to "look up" the same user again.
+    // additional query per user to "look up" the same user again. It trips
+    // the repeated-SELECT heuristic, and its 5 queries also exceed its
+    // budget of 2.
     let scoped = queryhound
         .scope("list users and re-fetch each one")
+        .query_budget(2)
         .run(async {
             let ids: Vec<i64> = sqlx::query("SELECT id FROM users")
                 .fetch_all(&pool)
@@ -80,11 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
 
             for id in &ids {
-                sqlx::query("SELECT id, name FROM users WHERE id = ?")
-                    .bind(*id)
-                    .fetch_optional(&pool)
-                    .await
-                    .expect("query succeeds");
+                load_user(&pool, *id).await;
             }
 
             ids.len()

@@ -4,26 +4,29 @@
 //! always reached through an `Arc` shared between a [`QueryHound`] handle
 //! and its matching [`QueryHoundLayer`](crate::QueryHoundLayer) -- there is
 //! no global or `static` collector anywhere in this crate. Each active
-//! scope gets its own entry with its own lock, so concurrent scopes never
-//! contend with each other beyond the brief map lookup needed to find that
-//! entry.
+//! scope gets its own [`ScopeState`] with its own lock. The registry's map
+//! is only consulted when a scope begins or ends and once when its span is
+//! created; recording a query goes straight to the scope's own state
+//! through a [`Weak`] reference kept in the span, so concurrent scopes never
+//! contend with each other.
 //!
-//! The one piece of process-wide state is [`NEXT_SCOPE_ID`], a plain
-//! counter that makes every [`ScopeId`] unique across *all* registries in
-//! the process. That uniqueness is what lets several independent
-//! `QueryHound` instances share one `tracing` subscriber: each layer can
-//! tell its own scope spans apart from another instance's simply by asking
-//! its own registry whether it knows the id.
+//! The only process-wide state is two plain counters: [`NEXT_SCOPE_ID`],
+//! which makes every [`ScopeId`] unique across *all* registries in the
+//! process, and [`NEXT_REGISTRY_ID`], which tells registries apart. Both are
+//! what let several independent `QueryHound` instances share one `tracing`
+//! subscriber: only the layer whose registry knows a scope's id marks that
+//! scope's span, and each layer only follows marks carrying its own
+//! registry id.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tracing::Instrument;
 
 use crate::config::{QueryHoundBuilder, QueryHoundConfig};
-use crate::detector;
+use crate::detector::Aggregator;
 use crate::event::QueryEvent;
 use crate::report::QueryReport;
 
@@ -43,6 +46,9 @@ pub(crate) const SCOPE_ID_FIELD: &str = "queryhound.scope_id";
 /// mistake the other instance's scope span for one of its own.
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(0);
 
+/// The source of every [`ScopeRegistry::id`] in the process.
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Uniquely identifies one scope within the whole process (not merely
 /// within one [`ScopeRegistry`]; see [`NEXT_SCOPE_ID`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,27 +64,41 @@ impl ScopeId {
     }
 }
 
-struct Collector {
-    events: Vec<QueryEvent>,
-    /// How many queries arrived after `maximum_queries_per_scope` was
-    /// reached and were therefore not kept. Non-zero means truncated.
-    dropped: usize,
-}
-
-struct ScopeState {
+/// One active scope. Owned (strongly) only by its [`ScopeRegistry`] entry,
+/// so once the scope ends, every [`Weak`] reference to it -- in particular
+/// the one [`QueryHoundLayer`](crate::QueryHoundLayer) keeps in the scope's
+/// span -- stops resolving.
+pub(crate) struct ScopeState {
     name: String,
     config: QueryHoundConfig,
-    collector: Mutex<Collector>,
+    aggregator: Mutex<Aggregator>,
+}
+
+impl ScopeState {
+    /// Records `event`, executed from `origin` (span names, outermost
+    /// first), unless this scope has already reached its configured query
+    /// limit, in which case it is only counted.
+    pub(crate) fn record(&self, event: QueryEvent, origin: &[&'static str]) {
+        lock(&self.aggregator).record(&self.config, event, origin);
+    }
+
+    /// Records that a layer of this scope's instance saw the scope's span,
+    /// so queries inside it can be attributed; see
+    /// [`QueryReport::observed`](crate::QueryReport::observed).
+    pub(crate) fn mark_observed(&self) {
+        lock(&self.aggregator).mark_observed();
+    }
 }
 
 /// The registry of currently active scopes, shared between a [`QueryHound`]
 /// handle and its [`QueryHoundLayer`](crate::QueryHoundLayer).
 ///
 /// Every scope owns its own [`Mutex`]-protected collector; the registry's
-/// own lock is only ever held for the short map lookup/insert/remove, never
-/// while recording or formatting a query, so concurrent scopes do not
-/// serialize on each other.
+/// own lock is only ever held for the short map lookup/insert/remove when a
+/// scope begins, ends, or has its span created -- never per query -- so
+/// concurrent scopes do not serialize on each other.
 pub(crate) struct ScopeRegistry {
+    id: u64,
     scopes: Mutex<HashMap<ScopeId, Arc<ScopeState>>>,
 }
 
@@ -94,8 +114,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl ScopeRegistry {
     pub(crate) fn new() -> Self {
         Self {
+            id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
             scopes: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Identifies this registry within the process.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     fn begin(&self, name: String, config: QueryHoundConfig) -> ScopeId {
@@ -103,51 +129,26 @@ impl ScopeRegistry {
         let state = Arc::new(ScopeState {
             name,
             config,
-            collector: Mutex::new(Collector {
-                events: Vec::new(),
-                dropped: 0,
-            }),
+            aggregator: Mutex::new(Aggregator::new()),
         });
         lock(&self.scopes).insert(id, state);
         id
     }
 
-    /// Records `event` against `id`, if that scope is still active and has
-    /// not yet reached its configured query limit. Silently does nothing
-    /// if the scope is unknown (for example, because it already ended).
-    pub(crate) fn record(&self, id: ScopeId, event: QueryEvent) {
-        let Some(state) = lock(&self.scopes).get(&id).cloned() else {
-            return;
-        };
-
-        let mut collector = lock(&state.collector);
-        if collector.events.len() < state.config.maximum_queries_per_scope {
-            collector.events.push(event);
-        } else {
-            collector.dropped = collector.dropped.saturating_add(1);
-        }
+    /// Returns a weak reference to `id`'s state if `id` is a currently
+    /// active scope of *this* registry. A scope created by a different
+    /// `QueryHound` instance sharing the same subscriber is never found
+    /// here, since scope ids are unique process-wide.
+    pub(crate) fn resolve(&self, id: ScopeId) -> Option<Weak<ScopeState>> {
+        lock(&self.scopes).get(&id).map(Arc::downgrade)
     }
 
-    /// Returns `true` if `id` is a currently active scope of *this*
-    /// registry. A scope span created by a different `QueryHound` instance
-    /// sharing the same subscriber is never active here, since scope ids
-    /// are unique process-wide.
-    pub(crate) fn contains(&self, id: ScopeId) -> bool {
-        lock(&self.scopes).contains_key(&id)
-    }
-
-    /// Removes the scope and returns its collected data, if it was still
-    /// present: `(name, config, kept events, dropped query count)`.
-    fn end(&self, id: ScopeId) -> Option<(String, QueryHoundConfig, Vec<QueryEvent>, usize)> {
+    /// Removes the scope and returns its name, configuration and
+    /// aggregated queries, if it was still present.
+    fn end(&self, id: ScopeId) -> Option<(String, QueryHoundConfig, Aggregator)> {
         let state = lock(&self.scopes).remove(&id)?;
-        let mut collector = lock(&state.collector);
-        let events = std::mem::take(&mut collector.events);
-        Some((
-            state.name.clone(),
-            state.config.clone(),
-            events,
-            collector.dropped,
-        ))
+        let aggregator = std::mem::replace(&mut *lock(&state.aggregator), Aggregator::new());
+        Some((state.name.clone(), state.config.clone(), aggregator))
     }
 
     /// Removes the scope without returning its data. Used for cleanup when
@@ -160,6 +161,18 @@ impl ScopeRegistry {
 
 #[cfg(test)]
 impl ScopeRegistry {
+    /// Test-only shortcut: records `event` against `id` if that scope is
+    /// still active, exactly as the layer does through the span's marker.
+    fn record(&self, id: ScopeId, event: QueryEvent) {
+        if let Some(state) = self.resolve(id).and_then(|state| state.upgrade()) {
+            state.record(event, &[]);
+        }
+    }
+
+    fn contains(&self, id: ScopeId) -> bool {
+        self.resolve(id).is_some()
+    }
+
     /// Test-only diagnostic: the number of currently active scopes. Not
     /// part of the public API -- see `tests` below for how cancellation
     /// and task-abort cleanup are verified without exposing this outside
@@ -246,6 +259,7 @@ impl QueryHound {
             hound: self,
             name: name.into(),
             repetition_threshold: None,
+            query_budget: None,
         }
     }
 
@@ -321,6 +335,7 @@ pub struct ScopeBuilder<'a> {
     hound: &'a QueryHound,
     name: String,
     repetition_threshold: Option<usize>,
+    query_budget: Option<usize>,
 }
 
 impl ScopeBuilder<'_> {
@@ -370,6 +385,36 @@ impl ScopeBuilder<'_> {
         self
     }
 
+    /// Sets [`QueryHoundConfig::query_budget`] for this scope only: the
+    /// most queries it may run before its report gets a
+    /// [`QueryBudgetExceeded`](crate::ViolationKind::QueryBudgetExceeded)
+    /// violation. Replaces any budget set on the [`QueryHound`] handle. A
+    /// budget of `0` means the scope must not run any query.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use queryhound::QueryHound;
+    ///
+    /// # async fn list_users() {}
+    /// # async fn run() {
+    /// let (queryhound, _layer) = QueryHound::builder().build().unwrap();
+    ///
+    /// // Listing users must keep taking at most two queries.
+    /// let scoped = queryhound
+    ///     .scope("list users")
+    ///     .query_budget(2)
+    ///     .run(list_users())
+    ///     .await;
+    ///
+    /// scoped.report.assert_clean();
+    /// # }
+    /// ```
+    pub fn query_budget(mut self, budget: usize) -> Self {
+        self.query_budget = Some(budget);
+        self
+    }
+
     /// Runs `future` to completion inside a new QueryHound scope and
     /// returns a [`ScopedOutput`] pairing `future`'s own output with the
     /// resulting [`QueryReport`].
@@ -407,10 +452,14 @@ impl ScopeBuilder<'_> {
             hound,
             name,
             repetition_threshold,
+            query_budget,
         } = self;
         let mut config = hound.config.clone();
         if let Some(threshold) = repetition_threshold {
             config.repetition_threshold = threshold;
+        }
+        if query_budget.is_some() {
+            config.query_budget = query_budget;
         }
         let registry = Arc::clone(&hound.registry);
         let scope_id = registry.begin(name.clone(), config.clone());
@@ -439,13 +488,12 @@ impl ScopeBuilder<'_> {
 
         let output = future.instrument(span).await;
 
-        let (name, config, events, dropped) =
-            registry
-                .end(scope_id)
-                .unwrap_or((name, config, Vec::new(), 0));
+        let (name, config, aggregator) = registry
+            .end(scope_id)
+            .unwrap_or_else(|| (name, config, Aggregator::new()));
         drop(guard);
 
-        let report = detector::build_report(name, &config, events, dropped);
+        let report = aggregator.into_report(name, &config);
         ScopedOutput { output, report }
     }
 }
@@ -491,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn end_removes_the_scope_and_returns_its_events() {
+    fn end_removes_the_scope_and_returns_its_aggregated_queries() {
         let registry = ScopeRegistry::new();
         let id = registry.begin("scope".to_owned(), QueryHoundConfig::default());
         registry.record(
@@ -505,12 +553,32 @@ mod tests {
             },
         );
 
-        let (name, _config, events, dropped) = registry.end(id).expect("scope was active");
+        let (name, _config, aggregator) = registry.end(id).expect("scope was active");
         assert_eq!(name, "scope");
-        assert_eq!(events.len(), 1);
-        assert_eq!(dropped, 0);
+        assert_eq!(aggregator.analyzed(), 1);
+        assert_eq!(aggregator.dropped(), 0);
 
         assert!(registry.end(id).is_none());
+    }
+
+    #[test]
+    fn resolved_state_stops_resolving_once_the_scope_ends() {
+        let registry = ScopeRegistry::new();
+        let id = registry.begin("scope".to_owned(), QueryHoundConfig::default());
+        let weak = registry.resolve(id).expect("scope is active");
+        assert!(weak.upgrade().is_some());
+
+        registry.end(id).expect("scope was active");
+        assert!(
+            weak.upgrade().is_none(),
+            "the registry must hold the only strong reference to a scope"
+        );
+        assert!(registry.resolve(id).is_none());
+    }
+
+    #[test]
+    fn registry_ids_are_unique() {
+        assert_ne!(ScopeRegistry::new().id(), ScopeRegistry::new().id());
     }
 
     #[test]
@@ -535,9 +603,9 @@ mod tests {
             );
         }
 
-        let (_, _, events, dropped) = registry.end(id).expect("scope was active");
-        assert_eq!(events.len(), 2);
-        assert_eq!(dropped, 3);
+        let (_, _, aggregator) = registry.end(id).expect("scope was active");
+        assert_eq!(aggregator.analyzed(), 2);
+        assert_eq!(aggregator.dropped(), 3);
     }
 
     #[tokio::test]
@@ -649,6 +717,49 @@ mod tests {
             "a threshold override of 0 must be clamped to 1, not silently ignored"
         );
         assert_eq!(scoped.report.violations[0].threshold, 1);
+    }
+
+    #[tokio::test]
+    async fn scope_level_query_budget_replaces_the_handle_budget() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .query_budget(10)
+            .build()
+            .expect("valid config");
+
+        let record_three = || async {
+            let registry = &queryhound.registry;
+            let scope_id = registry.sole_active_scope();
+            for _ in 0..3 {
+                registry.record(
+                    scope_id,
+                    QueryEvent {
+                        statement: "INSERT INTO t VALUES ($1)".to_owned(),
+                        summary: None,
+                        rows_affected: None,
+                        rows_returned: None,
+                        elapsed: None,
+                    },
+                );
+            }
+        };
+
+        let within = queryhound.scope("handle budget").run(record_three()).await;
+        assert!(
+            within.report.is_clean(),
+            "3 queries fit the handle budget of 10"
+        );
+
+        let over = queryhound
+            .scope("tight budget")
+            .query_budget(2)
+            .run(record_three())
+            .await;
+        assert_eq!(over.report.violations.len(), 1);
+        assert_eq!(
+            over.report.violations[0].kind,
+            crate::ViolationKind::QueryBudgetExceeded
+        );
+        assert_eq!(over.report.violations[0].threshold, 2);
     }
 
     #[tokio::test]

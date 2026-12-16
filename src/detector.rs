@@ -25,7 +25,15 @@ fn is_ignored_by_regex(_config: &QueryHoundConfig, _canonical: &str) -> bool {
     false
 }
 
+/// How many distinct [origins](crate::QueryGroup::origins) a group keeps.
+pub(crate) const MAXIMUM_ORIGINS_PER_GROUP: usize = 5;
+
 struct Accumulator {
+    /// The canonical form of the group's first statement.
+    canonical_statement: String,
+    /// Distinct span paths the group's statements ran from, in the order
+    /// first seen, at most [`MAXIMUM_ORIGINS_PER_GROUP`].
+    origins: Vec<Vec<&'static str>>,
     representative_statement: String,
     executions: usize,
     total_elapsed: Option<Duration>,
@@ -35,26 +43,90 @@ struct Accumulator {
     kind: StatementKind,
 }
 
-/// Builds a [`QueryReport`] from the raw events collected for one scope.
+impl Accumulator {
+    fn add(&mut self, event: &QueryEvent, origin: &[&'static str]) {
+        self.executions += 1;
+
+        if self.origins.len() < MAXIMUM_ORIGINS_PER_GROUP
+            && !self.origins.iter().any(|known| known.as_slice() == origin)
+        {
+            self.origins.push(origin.to_vec());
+        }
+
+        if let Some(elapsed) = event.elapsed {
+            // Saturating: `Duration + Duration` panics on overflow, and this
+            // runs inside the layer, on the application's query path.
+            self.total_elapsed = Some(
+                self.total_elapsed
+                    .unwrap_or_default()
+                    .saturating_add(elapsed),
+            );
+            self.maximum_elapsed = Some(match self.maximum_elapsed {
+                Some(current_max) => current_max.max(elapsed),
+                None => elapsed,
+            });
+        }
+
+        if let Some(rows) = event.rows_returned {
+            self.total_rows_returned =
+                Some(self.total_rows_returned.unwrap_or(0).saturating_add(rows));
+        }
+        if let Some(rows) = event.rows_affected {
+            self.total_rows_affected =
+                Some(self.total_rows_affected.unwrap_or(0).saturating_add(rows));
+        }
+    }
+}
+
+/// Groups one scope's queries incrementally, as they are recorded.
 ///
-/// `events` should contain every query the scope's collector accepted,
-/// in the order they were recorded. `dropped` is how many further queries
-/// the collector observed but did not keep because
-/// [`QueryHoundConfig::maximum_queries_per_scope`] had been reached; a
-/// non-zero value marks the report as truncated.
-pub(crate) fn build_report(
-    scope_name: String,
-    config: &QueryHoundConfig,
-    events: Vec<QueryEvent>,
+/// Memory grows with the number of *distinct* canonical statements, not
+/// with the number of queries: a scope that runs the same `SELECT` ten
+/// thousand times keeps one group with a counter, not ten thousand copies
+/// of the statement text.
+pub(crate) struct Aggregator {
+    /// Queries accepted for analysis (ignored or filtered ones included).
+    analyzed: usize,
+    /// Queries observed after [`QueryHoundConfig::maximum_queries_per_scope`]
+    /// was reached and therefore not analyzed. Non-zero means truncated.
     dropped: usize,
-) -> QueryReport {
-    let truncated = dropped > 0;
-    let total_queries = events.len().saturating_add(dropped);
+    /// Keyed by [`fingerprint::grouping_key`].
+    groups: HashMap<String, Accumulator>,
+    /// Whether a layer of this scope's `QueryHound` instance saw the
+    /// scope's span; see [`QueryReport::observed`].
+    observed: bool,
+}
 
-    let mut order: Vec<String> = Vec::new();
-    let mut accumulators: HashMap<String, Accumulator> = HashMap::new();
+impl Aggregator {
+    pub(crate) fn new() -> Self {
+        Self {
+            analyzed: 0,
+            dropped: 0,
+            groups: HashMap::new(),
+            observed: false,
+        }
+    }
 
-    for event in events {
+    /// Records that a layer of this scope's instance saw the scope's span.
+    pub(crate) fn mark_observed(&mut self) {
+        self.observed = true;
+    }
+
+    /// Analyzes `event`, executed from `origin` (span names, outermost
+    /// first), against `config`, unless the scope has already reached its
+    /// query limit, in which case it is only counted.
+    pub(crate) fn record(
+        &mut self,
+        config: &QueryHoundConfig,
+        event: QueryEvent,
+        origin: &[&'static str],
+    ) {
+        if self.analyzed >= config.maximum_queries_per_scope {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.analyzed += 1;
+
         let canonical = fingerprint::canonicalize(&event.statement);
 
         let is_ignored = config
@@ -63,137 +135,172 @@ pub(crate) fn build_report(
             .any(|pattern| canonical.contains(pattern.as_str()))
             || is_ignored_by_regex(config, &canonical);
         if is_ignored {
-            continue;
+            return;
+        }
+
+        let key = fingerprint::grouping_key(&canonical, config.normalize_literals);
+        if let Some(accumulator) = self.groups.get_mut(&key) {
+            accumulator.add(&event, origin);
+            return;
         }
 
         let kind = fingerprint::classify_statement(&canonical);
         if config.select_only && kind != StatementKind::Select {
-            continue;
+            return;
         }
 
-        let accumulator = accumulators.entry(canonical.clone()).or_insert_with(|| {
-            order.push(canonical.clone());
-            Accumulator {
-                representative_statement: event.statement.clone(),
-                executions: 0,
-                total_elapsed: None,
-                maximum_elapsed: None,
-                total_rows_returned: None,
-                total_rows_affected: None,
-                kind,
-            }
-        });
-
-        accumulator.executions += 1;
-
-        if let Some(elapsed) = event.elapsed {
-            accumulator.total_elapsed =
-                Some(accumulator.total_elapsed.unwrap_or_default() + elapsed);
-            accumulator.maximum_elapsed = Some(match accumulator.maximum_elapsed {
-                Some(current_max) => current_max.max(elapsed),
-                None => elapsed,
-            });
-        }
-
-        // `rows_returned` and `rows_affected` are tracked as independent,
-        // saturating sums: they are driver-provided metadata (see
-        // `QueryGroup`'s docs) and must never be combined into one total.
-        if let Some(rows) = event.rows_returned {
-            accumulator.total_rows_returned = Some(
-                accumulator
-                    .total_rows_returned
-                    .unwrap_or(0)
-                    .saturating_add(rows),
-            );
-        }
-        if let Some(rows) = event.rows_affected {
-            accumulator.total_rows_affected = Some(
-                accumulator
-                    .total_rows_affected
-                    .unwrap_or(0)
-                    .saturating_add(rows),
-            );
-        }
+        let mut accumulator = Accumulator {
+            canonical_statement: canonical,
+            origins: Vec::new(),
+            representative_statement: String::new(),
+            executions: 0,
+            total_elapsed: None,
+            maximum_elapsed: None,
+            total_rows_returned: None,
+            total_rows_affected: None,
+            kind,
+        };
+        accumulator.add(&event, origin);
+        accumulator.representative_statement = event.statement;
+        self.groups.insert(key, accumulator);
     }
 
-    let mut violations: Vec<(String, QueryViolation)> = Vec::new();
-    for canonical in &order {
-        let accumulator = &accumulators[canonical];
-        if accumulator.kind == StatementKind::Select
-            && accumulator.executions > config.repetition_threshold
-        {
+    #[cfg(test)]
+    pub(crate) fn analyzed(&self) -> usize {
+        self.analyzed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Builds the scope's [`QueryReport`] from everything recorded so far.
+    ///
+    /// Groups and violations are sorted by execution count (descending),
+    /// then canonical statement, so the report does not depend on the
+    /// order queries were recorded in.
+    pub(crate) fn into_report(self, scope_name: String, config: &QueryHoundConfig) -> QueryReport {
+        let truncated = self.dropped > 0;
+        let total_queries = self.analyzed.saturating_add(self.dropped);
+
+        let mut violations: Vec<(String, QueryViolation)> = Vec::new();
+        for (key, accumulator) in &self.groups {
+            if accumulator.kind == StatementKind::Select
+                && accumulator.executions > config.repetition_threshold
+            {
+                violations.push((
+                    key.clone(),
+                    QueryViolation {
+                        kind: ViolationKind::RepeatedSelect,
+                        statement: accumulator.representative_statement.clone(),
+                        executions: accumulator.executions,
+                        threshold: config.repetition_threshold,
+                        origins: format_origins(&accumulator.origins),
+                    },
+                ));
+            }
+        }
+
+        if truncated {
+            let statement = format!(
+                "(scope \"{scope_name}\" reached the configured maximum of {} tracked queries)",
+                config.maximum_queries_per_scope
+            );
             violations.push((
-                canonical.clone(),
+                statement.clone(),
                 QueryViolation {
-                    kind: ViolationKind::RepeatedSelect,
-                    statement: accumulator.representative_statement.clone(),
-                    executions: accumulator.executions,
-                    threshold: config.repetition_threshold,
+                    kind: ViolationKind::QueryLimitExceeded,
+                    statement,
+                    executions: self.analyzed,
+                    threshold: config.maximum_queries_per_scope,
+                    origins: Vec::new(),
                 },
             ));
         }
-    }
 
-    if truncated {
-        let statement = format!(
-            "(scope \"{scope_name}\" reached the configured maximum of {} tracked queries)",
-            config.maximum_queries_per_scope
-        );
-        violations.push((
-            statement.clone(),
-            QueryViolation {
-                kind: ViolationKind::QueryLimitExceeded,
-                statement,
-                // The number of queries actually recorded (and analyzed)
-                // before the limit kicked in; always the configured
-                // maximum in practice.
-                executions: total_queries - dropped,
-                threshold: config.maximum_queries_per_scope,
-            },
-        ));
-    }
+        if let Some(budget) = config.query_budget {
+            if total_queries > budget {
+                let statement = format!(
+                    "(scope \"{scope_name}\" ran {total_queries} queries; its query budget is {budget})"
+                );
+                violations.push((
+                    statement.clone(),
+                    QueryViolation {
+                        kind: ViolationKind::QueryBudgetExceeded,
+                        statement,
+                        executions: total_queries,
+                        threshold: budget,
+                        origins: Vec::new(),
+                    },
+                ));
+            }
+        }
 
-    violations.sort_by(|(canonical_a, violation_a), (canonical_b, violation_b)| {
-        violation_b
-            .executions
-            .cmp(&violation_a.executions)
-            .then_with(|| canonical_a.cmp(canonical_b))
-    });
-    let violations = violations
-        .into_iter()
-        .map(|(_, violation)| violation)
-        .collect();
+        violations.sort_by(|(key_a, violation_a), (key_b, violation_b)| {
+            violation_b
+                .executions
+                .cmp(&violation_a.executions)
+                .then_with(|| key_a.cmp(key_b))
+        });
+        let violations = violations
+            .into_iter()
+            .map(|(_, violation)| violation)
+            .collect();
 
-    let mut groups: Vec<QueryGroup> = order
-        .into_iter()
-        .map(|canonical| {
-            let accumulator = accumulators
-                .remove(&canonical)
-                .expect("every key in `order` was inserted into `accumulators` above");
-            QueryGroup {
-                canonical_statement: canonical,
+        let mut groups: Vec<QueryGroup> = self
+            .groups
+            .into_values()
+            .map(|accumulator| QueryGroup {
+                origins: format_origins(&accumulator.origins),
+                canonical_statement: accumulator.canonical_statement,
                 representative_statement: accumulator.representative_statement,
                 executions: accumulator.executions,
                 total_elapsed: accumulator.total_elapsed,
                 maximum_elapsed: accumulator.maximum_elapsed,
                 total_rows_returned: accumulator.total_rows_returned,
                 total_rows_affected: accumulator.total_rows_affected,
-            }
-        })
-        .collect();
-    groups.sort_by(|a, b| {
-        b.executions
-            .cmp(&a.executions)
-            .then_with(|| a.canonical_statement.cmp(&b.canonical_statement))
-    });
+            })
+            .collect();
+        groups.sort_by(|a, b| {
+            b.executions
+                .cmp(&a.executions)
+                .then_with(|| a.canonical_statement.cmp(&b.canonical_statement))
+        });
 
-    QueryReport {
-        scope_name,
-        total_queries,
-        groups,
-        violations,
-        truncated,
+        QueryReport {
+            scope_name,
+            total_queries,
+            groups,
+            violations,
+            truncated,
+            observed: self.observed,
+        }
     }
+}
+
+/// Joins each origin's span names with `" > "`. A query executed directly
+/// in the scope's body, outside any other span, becomes an empty string.
+fn format_origins(origins: &[Vec<&'static str>]) -> Vec<String> {
+    origins.iter().map(|origin| origin.join(" > ")).collect()
+}
+
+/// Test-only shortcut: aggregates `events` in order, then adds `dropped`
+/// queries that arrived past the limit, and builds the report.
+#[cfg(test)]
+pub(crate) fn build_report(
+    scope_name: String,
+    config: &QueryHoundConfig,
+    events: Vec<QueryEvent>,
+    dropped: usize,
+) -> QueryReport {
+    let mut aggregator = Aggregator::new();
+    aggregator.mark_observed();
+    for event in events {
+        aggregator.record(config, event, &[]);
+    }
+    aggregator.dropped = aggregator.dropped.saturating_add(dropped);
+    aggregator.into_report(scope_name, config)
 }
 
 #[cfg(test)]
@@ -263,6 +370,281 @@ mod tests {
         assert_eq!(report.violations[0].kind, ViolationKind::RepeatedSelect);
         assert_eq!(report.violations[0].executions, 4);
         assert_eq!(report.violations[0].threshold, 3);
+    }
+
+    #[test]
+    fn aggregator_keeps_one_entry_per_distinct_statement() {
+        let config = QueryHoundConfig::default();
+        let mut aggregator = Aggregator::new();
+        for i in 0..5_000 {
+            aggregator.record(
+                &config,
+                event("SELECT * FROM orders WHERE user_id = $1"),
+                &[],
+            );
+            aggregator.record(&config, event(&format!("SELECT {}", i % 2)), &[]);
+        }
+        assert_eq!(aggregator.groups.len(), 3);
+        assert_eq!(aggregator.analyzed(), 10_000);
+
+        let report = aggregator.into_report("scope".to_owned(), &config);
+        assert_eq!(report.total_queries, 10_000);
+        assert_eq!(report.groups[0].executions, 5_000);
+    }
+
+    #[test]
+    fn statements_differing_only_in_keyword_case_share_a_group() {
+        let config = QueryHoundConfig {
+            repetition_threshold: 3,
+            ..QueryHoundConfig::default()
+        };
+        let mut all_events = events("SELECT * FROM orders WHERE user_id = $1", 2);
+        all_events.extend(events("select * from orders where user_id = $1", 2));
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].executions, 4);
+        assert_eq!(
+            report.groups[0].canonical_statement, "SELECT * FROM orders WHERE user_id = $1",
+            "the group shows the canonical form of its first statement"
+        );
+        assert_eq!(report.violations.len(), 1);
+    }
+
+    #[test]
+    fn statements_differing_in_quoted_case_stay_apart() {
+        let config = QueryHoundConfig::default();
+        let all_events = vec![
+            event("SELECT * FROM users WHERE name = 'Ana'"),
+            event("SELECT * FROM users WHERE name = 'ana'"),
+            event(r#"SELECT "Name" FROM users"#),
+            event(r#"SELECT "name" FROM users"#),
+        ];
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
+        assert_eq!(report.groups.len(), 4);
+    }
+
+    #[test]
+    fn ignore_patterns_still_match_the_case_preserving_canonical_form() {
+        let config = QueryHoundConfig {
+            ignored_patterns: vec!["SELECT pg_advisory_lock".to_owned()],
+            ..QueryHoundConfig::default()
+        };
+        let report = build_report(
+            "scope".to_owned(),
+            &config,
+            events("SELECT pg_advisory_lock(1)", 10),
+            0,
+        );
+        assert!(report.groups.is_empty());
+    }
+
+    #[test]
+    fn interpolated_literals_are_separate_groups_by_default() {
+        let config = QueryHoundConfig {
+            repetition_threshold: 3,
+            ..QueryHoundConfig::default()
+        };
+        let all_events = (1..=5)
+            .map(|id| event(&format!("SELECT * FROM orders WHERE user_id = {id}")))
+            .collect();
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
+        assert_eq!(report.groups.len(), 5);
+        assert!(report.is_clean());
+    }
+
+    #[test]
+    fn normalize_literals_groups_interpolated_values_together() {
+        let config = QueryHoundConfig {
+            repetition_threshold: 3,
+            normalize_literals: true,
+            ..QueryHoundConfig::default()
+        };
+        let all_events = (1..=5)
+            .map(|id| {
+                event(&format!(
+                    "SELECT * FROM orders WHERE user_id = {id} AND status = 'status-{id}'"
+                ))
+            })
+            .collect();
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(
+            report.groups[0].canonical_statement,
+            "SELECT * FROM orders WHERE user_id = 1 AND status = 'status-1'",
+            "reports keep the literals of the group's first statement"
+        );
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].executions, 5);
+    }
+
+    #[test]
+    fn normalize_literals_keeps_placeholders_apart() {
+        let config = QueryHoundConfig {
+            normalize_literals: true,
+            ..QueryHoundConfig::default()
+        };
+        let all_events = vec![
+            event("SELECT * FROM t WHERE a = $1"),
+            event("SELECT * FROM t WHERE a = $2"),
+        ];
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
+        assert_eq!(report.groups.len(), 2);
+    }
+
+    #[test]
+    fn origins_are_distinct_in_first_seen_order_and_bounded() {
+        let config = QueryHoundConfig {
+            repetition_threshold: 1,
+            ..QueryHoundConfig::default()
+        };
+        let mut aggregator = Aggregator::new();
+        let paths: [&[&'static str]; 4] = [
+            &["handler", "load_orders"],
+            &[],
+            &["handler", "load_orders"],
+            &["worker"],
+        ];
+        for path in paths {
+            aggregator.record(&config, event("SELECT * FROM orders"), path);
+        }
+        let report = aggregator.into_report("scope".to_owned(), &config);
+        assert_eq!(
+            report.groups[0].origins,
+            vec![
+                "handler > load_orders".to_owned(),
+                String::new(),
+                "worker".to_owned()
+            ]
+        );
+        assert_eq!(report.violations[0].origins, report.groups[0].origins);
+
+        let mut aggregator = Aggregator::new();
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        for name in &names {
+            aggregator.record(&config, event("SELECT 1"), &[*name]);
+        }
+        let report = aggregator.into_report("scope".to_owned(), &config);
+        assert_eq!(report.groups[0].origins.len(), MAXIMUM_ORIGINS_PER_GROUP);
+        assert_eq!(report.groups[0].origins[0], "a");
+        assert_eq!(report.groups[0].executions, names.len());
+    }
+
+    fn budget(query_budget: usize) -> QueryHoundConfig {
+        QueryHoundConfig {
+            query_budget: Some(query_budget),
+            ..QueryHoundConfig::default()
+        }
+    }
+
+    #[test]
+    fn no_budget_by_default() {
+        let report = build_report(
+            "scope".to_owned(),
+            &QueryHoundConfig::default(),
+            events("INSERT INTO t VALUES ($1)", 1_000),
+            0,
+        );
+        assert!(report.is_clean());
+    }
+
+    #[test]
+    fn queries_within_the_budget_are_clean() {
+        let report = build_report("scope".to_owned(), &budget(3), events("SELECT 1", 3), 0);
+        assert!(report.is_clean());
+    }
+
+    #[test]
+    fn exceeding_the_budget_is_a_violation() {
+        let report = build_report("scope".to_owned(), &budget(3), events("SELECT 1", 2), 2);
+        let violation = report
+            .violations
+            .iter()
+            .find(|violation| violation.kind == ViolationKind::QueryBudgetExceeded)
+            .expect("4 queries exceed a budget of 3");
+        assert_eq!(violation.executions, 4, "dropped queries count too");
+        assert_eq!(violation.threshold, 3);
+    }
+
+    #[test]
+    fn budget_counts_ignored_and_non_select_statements() {
+        let config = QueryHoundConfig {
+            query_budget: Some(2),
+            ignored_patterns: vec!["pg_advisory_lock".to_owned()],
+            ..QueryHoundConfig::default()
+        };
+        let all_events = vec![
+            event("SELECT pg_advisory_lock(1)"),
+            event("INSERT INTO t VALUES ($1)"),
+            event("SELECT 1"),
+        ];
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(
+            report.violations[0].kind,
+            ViolationKind::QueryBudgetExceeded
+        );
+    }
+
+    #[test]
+    fn a_zero_budget_allows_no_query() {
+        assert!(build_report("scope".to_owned(), &budget(0), Vec::new(), 0).is_clean());
+        assert!(!build_report("scope".to_owned(), &budget(0), events("SELECT 1", 1), 0).is_clean());
+    }
+
+    #[test]
+    fn huge_durations_saturate_instead_of_panicking() {
+        let config = QueryHoundConfig::default();
+        let mut evs = events("SELECT 1", 2);
+        for event in &mut evs {
+            event.elapsed = Some(Duration::MAX);
+        }
+        let report = build_report("scope".to_owned(), &config, evs, 0);
+        assert_eq!(report.groups[0].total_elapsed, Some(Duration::MAX));
+    }
+
+    #[test]
+    fn commented_selects_are_grouped_and_flagged() {
+        let config = QueryHoundConfig {
+            repetition_threshold: 3,
+            ..QueryHoundConfig::default()
+        };
+        let all_events = (0..4)
+            .map(|i| {
+                event(&format!(
+                    "/* request_id={i} */\n-- orders for one user\nSELECT * FROM orders WHERE user_id = $1"
+                ))
+            })
+            .collect();
+        let report = build_report("scope".to_owned(), &config, all_events, 0);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(
+            report.groups[0].canonical_statement,
+            "SELECT * FROM orders WHERE user_id = $1"
+        );
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].kind, ViolationKind::RepeatedSelect);
+        assert_eq!(report.violations[0].executions, 4);
+    }
+
+    #[test]
+    fn commented_writable_cte_is_never_flagged() {
+        let config = QueryHoundConfig {
+            repetition_threshold: 3,
+            select_only: false,
+            ..QueryHoundConfig::default()
+        };
+        let report = build_report(
+            "scope".to_owned(),
+            &config,
+            events(
+                "WITH d AS ( -- remove expired\n DELETE FROM sessions RETURNING id) SELECT * FROM d",
+                10,
+            ),
+            0,
+        );
+        assert!(report.is_clean());
+        assert_eq!(report.groups.len(), 1);
     }
 
     #[test]

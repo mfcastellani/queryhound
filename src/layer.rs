@@ -2,7 +2,7 @@
 //! query-completion events and attributes them to the nearest active
 //! QueryHound scope.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tracing::field::{Field, Visit};
 use tracing::span;
@@ -10,18 +10,26 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::event::{SQLX_QUERY_TARGET, SqlxEventAdapter};
-use crate::scope::{SCOPE_ID_FIELD, SCOPE_SPAN_TARGET, ScopeId, ScopeRegistry};
+use crate::scope::{SCOPE_ID_FIELD, SCOPE_SPAN_TARGET, ScopeId, ScopeRegistry, ScopeState};
 
 /// Stored in a QueryHound scope span's extensions so [`QueryHoundLayer`]
 /// can find the nearest active scope for any given event by walking up the
 /// event's span scope, leaf to root, looking for the first span that
 /// carries one of these *and* belongs to that layer's own registry.
 ///
+/// The scope's state is resolved once, when the span is created, so
+/// recording a query never touches the registry's shared map: it only
+/// upgrades `state` and locks that one scope's collector. `state` stops
+/// upgrading as soon as the scope ends.
+///
 /// When several `QueryHoundLayer`s share one subscriber, every one of them
-/// sees the same scope span in `on_new_span` and derives the same marker
-/// from it (scope ids are unique process-wide), so only the first layer to
-/// get there inserts it; the rest find it already present.
-struct ScopeMarker(ScopeId);
+/// sees the same scope span in `on_new_span`, but only the layer whose
+/// registry knows the scope id (they are unique process-wide) inserts a
+/// marker, tagged with that registry's id.
+struct ScopeMarker {
+    registry_id: u64,
+    state: Weak<ScopeState>,
+}
 
 /// A [`tracing_subscriber::Layer`] that observes SQLx's `sqlx::query`
 /// tracing events and records them against whichever QueryHound scope is
@@ -88,14 +96,27 @@ where
         let mut visitor = ScopeIdVisitor::default();
         attrs.record(&mut visitor);
 
-        if let (Some(scope_id), Some(span)) = (visitor.scope_id, ctx.span(id)) {
+        let Some(scope_id) = visitor.scope_id else {
+            return;
+        };
+        // Another instance's scope: that instance's layer marks it.
+        let Some(state) = self.registry.resolve(ScopeId::from_u64(scope_id)) else {
+            return;
+        };
+        if let Some(active) = state.upgrade() {
+            active.mark_observed();
+        }
+
+        if let Some(span) = ctx.span(id) {
             let mut extensions = span.extensions_mut();
             // `ExtensionsMut::insert` panics if a value of this type is
-            // already present, which is exactly what happens when another
-            // `QueryHoundLayer` in the same subscriber has already marked
-            // this span. Its marker carries the same id, so keep it.
+            // already present. Only one registry can know this scope id, so
+            // that should never happen, but never panic on it.
             if extensions.get_mut::<ScopeMarker>().is_none() {
-                extensions.insert(ScopeMarker(ScopeId::from_u64(scope_id)));
+                extensions.insert(ScopeMarker {
+                    registry_id: self.registry.id(),
+                    state,
+                });
             }
         }
     }
@@ -111,7 +132,7 @@ where
             return;
         }
 
-        let Some(scope_id) = nearest_scope(&ctx, event, &self.registry) else {
+        let Some((state, origin)) = nearest_scope(&ctx, event, self.registry.id()) else {
             return;
         };
 
@@ -119,34 +140,46 @@ where
             return;
         };
 
-        self.registry.record(scope_id, query_event);
+        state.record(query_event, &origin);
     }
 }
 
-/// Finds the innermost active scope *of `registry`* for `event`, if any,
-/// by walking its span scope from leaf to root.
+/// Finds the innermost active scope *of the registry `registry_id`* for
+/// `event`, if any, by walking its span scope from leaf to root.
+///
+/// Also returns the query's origin: the names of the spans between the
+/// scope's span and the event, outermost first (for example
+/// `["list_users", "load_orders"]`). QueryHound's own scope spans are left
+/// out. The names are `&'static str` from span metadata, so collecting
+/// them allocates only the `Vec`.
 ///
 /// Scope spans that belong to a different `QueryHound` instance sharing
 /// the same subscriber are skipped rather than treated as the nearest
-/// scope: each instance attributes queries independently of the others.
+/// scope: each instance attributes queries independently of the others. So
+/// are scope spans whose scope has already ended (a span can outlive its
+/// scope, for example when it was captured to instrument a spawned task).
 fn nearest_scope<S>(
     ctx: &Context<'_, S>,
     event: &tracing::Event<'_>,
-    registry: &ScopeRegistry,
-) -> Option<ScopeId>
+    registry_id: u64,
+) -> Option<(Arc<ScopeState>, Vec<&'static str>)>
 where
     S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     let scope = ctx.event_scope(event)?;
+    let mut origin = Vec::new();
     for span in scope {
-        let marker = span
+        let state = span
             .extensions()
             .get::<ScopeMarker>()
-            .map(|marker| marker.0);
-        if let Some(scope_id) = marker {
-            if registry.contains(scope_id) {
-                return Some(scope_id);
-            }
+            .filter(|marker| marker.registry_id == registry_id)
+            .and_then(|marker| marker.state.upgrade());
+        if let Some(state) = state {
+            origin.reverse();
+            return Some((state, origin));
+        }
+        if span.metadata().target() != SCOPE_SPAN_TARGET {
+            origin.push(span.name());
         }
     }
     None

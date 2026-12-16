@@ -5,6 +5,100 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-15
+
+### Breaking changes
+
+- `fingerprint::canonicalize` now removes `--` line comments and
+  `/* ... */` block comments outside quotes. Statements that differ only
+  in comments, such as per-request sqlcommenter tags, are now grouped
+  together, and `QueryGroup::canonical_statement` no longer contains
+  comments. Ignore patterns (`ignore_statement`, `ignore_statement_regex`)
+  are matched against this canonical form, so a pattern can no longer
+  match text that only appears inside a comment.
+- Statements that differ only in the case of keywords or unquoted
+  identifiers (`SELECT` and `select`) are now grouped together, so their
+  executions add up toward `repetition_threshold`. Only the internal
+  grouping key is lowercased: `canonicalize` and `canonical_statement`
+  (now the canonical form of a group's first statement) keep their
+  original case, and ignore patterns are still matched against that
+  case-preserving form.
+- QueryHound no longer enables `tracing`'s and `tracing-subscriber`'s
+  default features: it depends on `tracing` with `std` and on
+  `tracing-subscriber` with `registry` and `std` only, so dependents no
+  longer compile `#[instrument]`'s proc macro, `fmt`, `ansi`, etc. just
+  because of QueryHound. Applications that used those features without
+  enabling them in their own `tracing`/`tracing-subscriber` dependency must
+  now enable them there.
+
+### Fixed
+
+- A query event with an extremely large duration made QueryHound panic
+  while summing durations (`Duration` addition overflows), inside the
+  layer and therefore on the application's query path. Durations now
+  saturate.
+- A `SELECT` preceded by a `--` line comment was classified as a
+  non-`SELECT` statement, so a repeated, commented `SELECT` never produced
+  a violation. Canonicalization collapsed the comment's newline into a
+  space, and the classifier then read the rest of the statement as part
+  of the comment.
+- A writable CTE whose `INSERT`, `UPDATE` or `DELETE` came after a `--`
+  line comment (`WITH d AS ( -- note\n DELETE ...) SELECT ...`) was
+  classified as a `SELECT` and could be reported as a probable N+1, for
+  the same reason.
+- A quote character inside a comment (`-- it's`) opened a quoted region
+  during canonicalization, so the rest of the statement kept its original
+  whitespace and was grouped apart from identical statements.
+
+### Added
+
+- `QueryReport::observed`: `false` when no layer of the scope's
+  `QueryHound` instance saw the scope -- the layer isn't installed in the
+  active subscriber, or a filter disabled QueryHound's `queryhound::scope`
+  span. Such a report is empty and clean only because nothing could be
+  observed; its `Display` now starts with a warning. `is_clean()` is
+  unchanged, so tests should also check `observed`.
+- Reports now show where a repeated `SELECT` was executed from: the
+  `tracing` spans between the scope and the query, outermost first
+  (`Executed from: list_users > load_orders`), in the new
+  `QueryGroup::origins` and `QueryViolation::origins` fields (up to five
+  distinct paths per group). Spans travel with the event across threads,
+  so this also works for drivers that run queries on their own thread.
+- Query budgets: `ScopeBuilder::query_budget(n)`, with a handle-wide
+  default in `QueryHoundBuilder::query_budget` /
+  `QueryHoundConfig::query_budget` (none by default). A scope that runs
+  more than `n` queries in total, of any kind, gets the new
+  `ViolationKind::QueryBudgetExceeded` violation.
+- `QueryHoundBuilder::normalize_literals` (and
+  `QueryHoundConfig::normalize_literals`, `false` by default): replaces
+  string and numeric literals with `?` for grouping, so statements that
+  interpolate different values into the SQL text are detected as one
+  repeated statement.
+
+### Changed
+
+- The first line of a report only counts repeated `SELECT`s as "probable
+  N+1" queries. A report whose only violations are a query budget or the
+  query limit now starts with `queryhound report for scope "..." is not
+  clean`; it previously called them N+1 queries.
+- The detailed documentation moved from the README to a new `guide`
+  module on docs.rs (`queryhound::guide`: setup, scopes, detection,
+  compatibility, privacy), whose pages live in `docs/guide/` and whose
+  examples run as doctests. The README is now a short overview.
+- A trailing semicolon followed by a comment (`SELECT 1; -- done`) is now
+  removed by `canonicalize` as well.
+- `examples/basic.rs` now also demonstrates query budgets, "Executed
+  from" origins and `QueryReport::observed`.
+- The documentation now explains how QueryHound can be blinded without
+  any error -- SQLx statement logging disabled, a global filter that drops
+  SQLx's events or QueryHound's scope span, `tracing`'s `max_level_*`
+  features -- and how to check for it.
+- A scope now aggregates its queries as they are recorded instead of
+  keeping every query until the scope ends: memory grows with the number
+  of distinct statements, not with the number of queries.
+- Recording a query no longer takes the registry-wide lock shared by all
+  active scopes; it only locks its own scope.
+
 ## [0.3.0] - 2026-12-09
 
 ### Breaking changes

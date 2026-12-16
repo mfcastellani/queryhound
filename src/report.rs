@@ -17,9 +17,14 @@ pub enum ViolationKind {
     RepeatedSelect,
     /// The scope recorded
     /// [`maximum_queries_per_scope`](crate::QueryHoundConfig::maximum_queries_per_scope)
-    /// queries and stopped collecting further ones. The report built from
+    /// queries and stopped analyzing further ones. The report built from
     /// this scope is [`truncated`](QueryReport::truncated).
     QueryLimitExceeded,
+    /// The scope ran more queries than its
+    /// [`query_budget`](crate::QueryHoundConfig::query_budget) allows. For
+    /// this kind, [`QueryViolation::executions`] is the number of queries
+    /// the scope ran and [`QueryViolation::threshold`] is the budget.
+    QueryBudgetExceeded,
 }
 
 /// A single detected problem within a scope.
@@ -41,6 +46,10 @@ pub struct QueryViolation {
     pub executions: usize,
     /// The configured limit that was exceeded.
     pub threshold: usize,
+    /// Where the statement was executed from, for a
+    /// [`ViolationKind::RepeatedSelect`]: the same value as the matching
+    /// [`QueryGroup::origins`]. Empty for every other kind.
+    pub origins: Vec<String>,
 }
 
 /// All queries observed for one canonical statement within a scope.
@@ -62,12 +71,29 @@ pub struct QueryViolation {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct QueryGroup {
-    /// The canonical form of the statement, used as the grouping key. See
-    /// [`crate::fingerprint::canonicalize`].
+    /// The canonical form of the group's first statement. See
+    /// [`crate::fingerprint::canonicalize`]. Statements are grouped by a
+    /// key derived from it, which also ignores case outside quotes (and,
+    /// with [`normalize_literals`](crate::QueryHoundConfig::normalize_literals),
+    /// literal values), so other statements in the group may differ from
+    /// this one in those respects.
     pub canonical_statement: String,
     /// The first raw (non-canonicalized) statement text observed for this
     /// group, kept for human-readable display.
     pub representative_statement: String,
+    /// Where this group's statements were executed from: the names of the
+    /// `tracing` spans between the scope and the query, outermost first,
+    /// joined with `" > "` (for example `"list_users > load_orders"`).
+    ///
+    /// Each distinct path is listed once, in the order first seen, up to
+    /// five paths. An empty string means a query ran directly in the
+    /// scope's body, outside any other span. Only spans your code (or a
+    /// library) creates appear here, for example with
+    /// [`#[tracing::instrument]`](https://docs.rs/tracing/latest/tracing/attr.instrument.html):
+    /// without them, every origin is empty. Spans work across threads, so
+    /// this also works for drivers that run queries on their own thread,
+    /// where a backtrace would only show the driver's code.
+    pub origins: Vec<String>,
     /// How many times a statement with this canonical form was executed.
     pub executions: usize,
     /// The sum of the recorded execution durations, if SQLx reported
@@ -124,7 +150,7 @@ pub struct QueryReport {
     /// [`truncated`](Self::truncated), this still counts the queries that
     /// arrived after the limit and were therefore not analyzed.
     pub total_queries: usize,
-    /// One entry per distinct canonical statement that was tracked (that
+    /// One entry per group of statements that was tracked (that
     /// is, not excluded by an ignore rule or by
     /// [`select_only`](crate::QueryHoundConfig::select_only)), ordered by
     /// [`executions`](QueryGroup::executions) descending, then by
@@ -132,14 +158,36 @@ pub struct QueryReport {
     pub groups: Vec<QueryGroup>,
     /// Detected problems, ordered by
     /// [`executions`](QueryViolation::executions) descending, then by the
-    /// associated canonical statement ascending.
+    /// associated statement's grouping key ascending.
     pub violations: Vec<QueryViolation>,
     /// `true` if the scope reached
     /// [`maximum_queries_per_scope`](crate::QueryHoundConfig::maximum_queries_per_scope)
-    /// and stopped recording further queries. When `true`, `violations`
+    /// and stopped analyzing further queries. When `true`, `violations`
     /// contains a [`ViolationKind::QueryLimitExceeded`] entry and the
     /// report may not reflect every query the scope actually executed.
     pub truncated: bool,
+    /// `true` if a [`QueryHoundLayer`](crate::QueryHoundLayer) of the
+    /// scope's [`QueryHound`](crate::QueryHound) instance saw the scope
+    /// start, so queries inside it could be attributed to it.
+    ///
+    /// `false` means the report is empty because nothing *could* be
+    /// observed, not because the code ran no queries: the layer is not
+    /// installed in the subscriber that was active (for example, it was
+    /// installed with a thread-local `set_default` on another thread, or not
+    /// at all), or a filter disabled QueryHound's `queryhound::scope` span.
+    /// [`Display`](std::fmt::Display) then starts with a warning. Such a
+    /// report is still [clean](Self::is_clean), so in tests that must not
+    /// pass vacuously, also check this field:
+    ///
+    /// ```rust,ignore
+    /// assert!(scoped.report.observed, "{}", scoped.report);
+    /// scoped.report.assert_clean();
+    /// ```
+    ///
+    /// It cannot detect SQLx not emitting query events at all (for
+    /// example, after `ConnectOptions::disable_statement_logging`); see
+    /// the [setup guide](crate::guide::setup#keep-sqlx-statement-logging-on).
+    pub observed: bool,
 }
 
 impl QueryReport {
@@ -192,26 +240,47 @@ impl QueryReport {
 
 impl fmt::Display for QueryReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.violations.is_empty() {
-            writeln!(
-                f,
-                "queryhound detected no probable N+1 queries in scope {:?}",
-                self.scope_name
-            )?;
-        } else {
+        let repeated_selects = self
+            .violations
+            .iter()
+            .filter(|violation| violation.kind == ViolationKind::RepeatedSelect)
+            .count();
+        if repeated_selects > 0 {
             writeln!(
                 f,
                 "queryhound detected {} probable N+1 {} in scope {:?}",
-                self.violations.len(),
-                if self.violations.len() == 1 {
+                repeated_selects,
+                if repeated_selects == 1 {
                     "query"
                 } else {
                     "queries"
                 },
                 self.scope_name
             )?;
+        } else if self.violations.is_empty() {
+            writeln!(
+                f,
+                "queryhound detected no probable N+1 queries in scope {:?}",
+                self.scope_name
+            )?;
+        } else {
+            // Only budget or limit violations: not N+1 queries, but the
+            // report is still not clean.
+            writeln!(
+                f,
+                "queryhound report for scope {:?} is not clean",
+                self.scope_name
+            )?;
         }
         writeln!(f)?;
+
+        if !self.observed {
+            writeln!(
+                f,
+                "warning: no QueryHoundLayer of this QueryHound instance saw this scope, so none of its queries could be recorded. Check that the layer is installed in the global default subscriber and that no filter disables the `queryhound::scope` span."
+            )?;
+            writeln!(f)?;
+        }
 
         for violation in &self.violations {
             match violation.kind {
@@ -223,12 +292,20 @@ impl fmt::Display for QueryReport {
                     )?;
                     writeln!(f)?;
                     writeln!(f, "{}", violation.statement)?;
+                    write_origins(f, &violation.origins)?;
                 }
                 ViolationKind::QueryLimitExceeded => {
                     writeln!(
                         f,
                         "Query limit exceeded: only the first {} of {} queries were analyzed (configured maximum: {}); the report is incomplete.",
                         violation.executions, self.total_queries, violation.threshold
+                    )?;
+                }
+                ViolationKind::QueryBudgetExceeded => {
+                    writeln!(
+                        f,
+                        "Query budget exceeded: the scope ran {} queries; its budget is {}.",
+                        violation.executions, violation.threshold
                     )?;
                 }
             }
@@ -250,6 +327,25 @@ impl fmt::Display for QueryReport {
             "  repeated statement executions: {repeated_statement_executions}"
         )
     }
+}
+
+/// Writes the "Executed from" section of a violation, unless no query ran
+/// inside a span (then every origin is empty and the section says
+/// nothing useful).
+fn write_origins(f: &mut fmt::Formatter<'_>, origins: &[String]) -> fmt::Result {
+    if origins.iter().all(String::is_empty) {
+        return Ok(());
+    }
+    writeln!(f)?;
+    writeln!(f, "Executed from:")?;
+    for origin in origins {
+        if origin.is_empty() {
+            writeln!(f, "  (the scope body)")?;
+        } else {
+            writeln!(f, "  {origin}")?;
+        }
+    }
+    Ok(())
 }
 
 /// An error carrying a [`QueryReport`] that contains at least one
@@ -290,6 +386,7 @@ mod tests {
             groups: Vec::new(),
             violations: Vec::new(),
             truncated: false,
+            observed: true,
         }
     }
 
@@ -312,6 +409,7 @@ mod tests {
             statement: "SELECT 1".to_owned(),
             executions: 4,
             threshold: 3,
+            origins: Vec::new(),
         });
         report.assert_clean();
     }
@@ -329,6 +427,7 @@ mod tests {
             statement: "SELECT 1".to_owned(),
             executions: 4,
             threshold: 3,
+            origins: Vec::new(),
         });
         let err = report.into_result().unwrap_err();
         assert!(err.report().violations.len() == 1);
@@ -354,11 +453,97 @@ mod tests {
             statement: String::new(),
             executions: 10,
             threshold: 10,
+            origins: Vec::new(),
         });
         assert!(
             report
                 .to_string()
                 .contains("only the first 10 of 12 queries were analyzed")
+        );
+    }
+
+    #[test]
+    fn display_lists_where_a_repeated_select_was_executed_from() {
+        let mut report = clean_report();
+        report.violations.push(QueryViolation {
+            kind: ViolationKind::RepeatedSelect,
+            statement: "SELECT 1".to_owned(),
+            executions: 4,
+            threshold: 3,
+            origins: vec!["list_users > load_orders".to_owned(), String::new()],
+        });
+        let text = report.to_string();
+        assert!(
+            text.contains("Executed from:\n  list_users > load_orders\n  (the scope body)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn display_omits_origins_when_no_query_ran_inside_a_span() {
+        let mut report = clean_report();
+        report.violations.push(QueryViolation {
+            kind: ViolationKind::RepeatedSelect,
+            statement: "SELECT 1".to_owned(),
+            executions: 4,
+            threshold: 3,
+            origins: vec![String::new()],
+        });
+        assert!(!report.to_string().contains("Executed from"));
+    }
+
+    #[test]
+    fn display_explains_an_exceeded_query_budget() {
+        let mut report = clean_report();
+        report.total_queries = 5;
+        report.violations.push(QueryViolation {
+            kind: ViolationKind::QueryBudgetExceeded,
+            statement: String::new(),
+            executions: 5,
+            threshold: 3,
+            origins: Vec::new(),
+        });
+        let text = report.to_string();
+        assert!(
+            text.starts_with("queryhound report for scope \"example\" is not clean"),
+            "a budget violation is not an N+1 query: {text}"
+        );
+        assert!(text.contains("Query budget exceeded: the scope ran 5 queries; its budget is 3."));
+    }
+
+    #[test]
+    fn display_header_counts_only_repeated_selects() {
+        let mut report = clean_report();
+        report.violations.push(QueryViolation {
+            kind: ViolationKind::RepeatedSelect,
+            statement: "SELECT 1".to_owned(),
+            executions: 4,
+            threshold: 3,
+            origins: Vec::new(),
+        });
+        report.violations.push(QueryViolation {
+            kind: ViolationKind::QueryBudgetExceeded,
+            statement: String::new(),
+            executions: 6,
+            threshold: 3,
+            origins: Vec::new(),
+        });
+        assert!(
+            report
+                .to_string()
+                .contains("detected 1 probable N+1 query in")
+        );
+    }
+
+    #[test]
+    fn display_warns_when_the_scope_was_not_observed() {
+        let mut report = clean_report();
+        assert!(!report.to_string().contains("warning:"));
+        report.observed = false;
+        assert!(
+            report
+                .to_string()
+                .contains("warning: no QueryHoundLayer of this QueryHound instance saw this scope")
         );
     }
 
@@ -370,12 +555,14 @@ mod tests {
             statement: "SELECT 1".to_owned(),
             executions: 4,
             threshold: 3,
+            origins: Vec::new(),
         });
         report.violations.push(QueryViolation {
             kind: ViolationKind::RepeatedSelect,
             statement: "SELECT 2".to_owned(),
             executions: 5,
             threshold: 3,
+            origins: Vec::new(),
         });
         assert!(report.to_string().contains("2 probable N+1 queries"));
     }

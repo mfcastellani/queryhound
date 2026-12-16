@@ -90,9 +90,21 @@ pub struct QueryHoundConfig {
     /// for violations. When `false`, every statement type is tracked in
     /// `groups` for visibility, but only `SELECT`-classified statements
     /// can ever produce a [`RepeatedSelect`](crate::ViolationKind::RepeatedSelect)
-    /// violation: repeated-statement detection in this MVP is a
+    /// violation: repeated-statement detection is a
     /// SELECT-only heuristic regardless of this flag.
     pub select_only: bool,
+    /// When `true`, string and numeric literals are replaced by `?` before
+    /// statements are grouped, so statements that interpolate different
+    /// values into the SQL text (`WHERE id = 1`, `WHERE id = 2`, ...) count
+    /// as one repeated statement. `false` by default: with bound parameters
+    /// (`$1`, `?`), which SQLx applications should use anyway, the
+    /// statement text never contains the values and this is not needed.
+    ///
+    /// Only grouping changes: reports still show each group's canonical
+    /// statement with its literals, and ignore patterns are still matched
+    /// against the canonical form. Lists of different lengths
+    /// (`IN (1, 2)` and `IN (1, 2, 3)`) are still different groups.
+    pub normalize_literals: bool,
     /// Statements whose canonical form contains any of these substrings
     /// are excluded entirely from grouping, tracking, and violations
     /// (though they still count toward
@@ -109,10 +121,28 @@ pub struct QueryHoundConfig {
     #[cfg(feature = "regex")]
     #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
     pub ignored_regex_patterns: Vec<IgnoredRegexPattern>,
-    /// The maximum number of queries collected per scope. Must be at
-    /// least `1`. Once reached, further queries in that scope are not
-    /// recorded; see [`crate::ViolationKind::QueryLimitExceeded`].
+    /// The maximum number of queries analyzed per scope. Must be at least
+    /// `1`. Once reached, further queries in that scope are only counted
+    /// in [`QueryReport::total_queries`](crate::QueryReport::total_queries);
+    /// see [`crate::ViolationKind::QueryLimitExceeded`].
     pub maximum_queries_per_scope: usize,
+    /// The most queries a scope may run before it is reported, or `None`
+    /// (the default) for no budget. When a scope runs *more* than this
+    /// many queries, its report gets a
+    /// [`QueryBudgetExceeded`](crate::ViolationKind::QueryBudgetExceeded)
+    /// violation.
+    ///
+    /// Every query counts, the same ones
+    /// [`QueryReport::total_queries`](crate::QueryReport::total_queries)
+    /// counts: statements of any type, ignored ones, and ones past
+    /// [`maximum_queries_per_scope`](Self::maximum_queries_per_scope). A
+    /// budget of `0` means the scope must not run any query.
+    ///
+    /// Unlike the repetition heuristic, a budget catches *any* growth in
+    /// the number of queries, which makes it a useful regression test for
+    /// an endpoint: "listing users takes at most 3 queries". It is usually
+    /// set per scope, with [`ScopeBuilder::query_budget`](crate::ScopeBuilder::query_budget).
+    pub query_budget: Option<usize>,
 }
 
 impl Default for QueryHoundConfig {
@@ -120,10 +150,12 @@ impl Default for QueryHoundConfig {
         Self {
             repetition_threshold: 3,
             select_only: true,
+            normalize_literals: false,
             ignored_patterns: Vec::new(),
             #[cfg(feature = "regex")]
             ignored_regex_patterns: Vec::new(),
             maximum_queries_per_scope: 10_000,
+            query_budget: None,
         }
     }
 }
@@ -195,6 +227,12 @@ impl QueryHoundBuilder {
         self
     }
 
+    /// Sets [`QueryHoundConfig::normalize_literals`].
+    pub fn normalize_literals(mut self, normalize_literals: bool) -> Self {
+        self.config.normalize_literals = normalize_literals;
+        self
+    }
+
     /// Adds a substring pattern to [`QueryHoundConfig::ignored_patterns`].
     ///
     /// The pattern is matched against the *canonical* form of each
@@ -223,6 +261,14 @@ impl QueryHoundBuilder {
     #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
     pub fn ignore_statement_regex(mut self, pattern: impl Into<String>) -> Self {
         self.pending_regex_patterns.push(pattern.into());
+        self
+    }
+
+    /// Sets [`QueryHoundConfig::query_budget`] for every scope started
+    /// from the resulting handle. A scope can set its own with
+    /// [`ScopeBuilder::query_budget`](crate::ScopeBuilder::query_budget).
+    pub fn query_budget(mut self, budget: usize) -> Self {
+        self.config.query_budget = Some(budget);
         self
     }
 
@@ -288,8 +334,10 @@ mod tests {
         let config = QueryHoundConfig::default();
         assert_eq!(config.repetition_threshold, 3);
         assert!(config.select_only);
+        assert!(!config.normalize_literals);
         assert!(config.ignored_patterns.is_empty());
         assert_eq!(config.maximum_queries_per_scope, 10_000);
+        assert_eq!(config.query_budget, None);
     }
 
     #[test]
@@ -309,6 +357,7 @@ mod tests {
         let result = QueryHound::builder()
             .repetition_threshold(5)
             .select_only(false)
+            .normalize_literals(true)
             .ignore_statement("SELECT pg_advisory_lock")
             .maximum_queries_per_scope(100)
             .build();

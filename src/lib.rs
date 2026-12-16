@@ -62,148 +62,43 @@
 //! }
 //! ```
 //!
-//! **Install the layer as part of the process's *global* default
-//! subscriber** (`try_init()` / `.init()` / `set_global_default`), not
-//! merely a thread-local override (`tracing::subscriber::set_default`).
-//! Some SQLx drivers execute queries on a dedicated background thread --
-//! verified for `sqlx-sqlite`, whose connection worker runs on its own
-//! `std::thread` because SQLite's C API is blocking -- so a thread-local
-//! override installed on the calling task's thread is never seen by that
-//! worker thread. A global default is visible from every thread and does
-//! not have this problem. See the README's "Tracing subscriber setup"
-//! section for the full explanation, including how to compose QueryHound's
-//! layer with an existing `fmt` layer and how to scope filtering to just
-//! one of them.
+//! Install the layer in the process's **global** default subscriber, not a
+//! thread-local override: some SQLx drivers run queries on their own
+//! background thread. In tests, share one [`QueryHound`] across the whole
+//! process. See [`guide::setup`] and [`guide::scopes`].
 //!
-//! The same requirement applies in tests, where a global default can only
-//! be installed once per process: share one [`QueryHound`] handle across
-//! tests (for example, behind a `std::sync::OnceLock`) rather than
-//! installing a fresh subscriber per test. See the README's "Test usage"
-//! section and `tests/sqlx_integration.rs` for a complete, runnable
-//! pattern.
+//! QueryHound only sees the queries SQLx logs: keep SQLx's statement logging
+//! on, and don't let a global filter drop SQLx's `sqlx::query` events or
+//! QueryHound's `queryhound::scope` span. [`QueryReport::observed`] tells
+//! you whether the layer saw a scope at all.
 //!
-//! # `ScopedOutput`
+//! # Guide
 //!
-//! [`ScopeBuilder::run`] returns a [`ScopedOutput<T>`], pairing the value
-//! your future produced with the [`QueryReport`]. QueryHound never
-//! inspects or flattens that value, even when it is itself a `Result`:
+//! The [`guide`] module covers everything beyond the API reference:
 //!
-//! ```
-//! # use queryhound::QueryHound;
-//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! # let (queryhound, _layer) = QueryHound::builder().build()?;
-//! # async fn load_users() -> Result<Vec<u32>, std::io::Error> { Ok(vec![1, 2, 3]) }
-//! let scoped = queryhound.scope("load users").run(load_users()).await;
-//! // scoped: queryhound::ScopedOutput<Result<Vec<u32>, std::io::Error>>
-//! scoped.report.assert_clean();
-//! let users = scoped.output?;
-//! # let _ = users;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! # Nested scopes
-//!
-//! A query belongs only to the **nearest** active QueryHound scope in the
-//! `tracing` span ancestry -- never to an outer scope it happens to be
-//! nested inside, and never duplicated across both. See
-//! [`ScopeBuilder::run`] and `tests/tracing_integration.rs` for a worked
-//! example. This is fixed MVP behavior; there is no configuration to
-//! change nested-scope propagation.
-//!
-//! # Multiple instances
-//!
-//! Several independent [`QueryHound`] instances may install their layers in
-//! the same subscriber. Each one records queries only into its own scopes
-//! and ignores the others' scope spans entirely, so the nearest-scope rule
-//! above applies among the scopes of one instance. See
-//! `tests/multiple_instances.rs`.
-//!
-//! # Spawned tasks
-//!
-//! A bare `tokio::spawn` does not inherit the ambient tracing span, so
-//! queries made inside it are **not** attributed to the spawning scope:
-//!
-//! ```rust,ignore
-//! queryhound.scope("operation").run(async {
-//!     tokio::spawn(async {
-//!         execute_query().await; // not counted toward "operation"
-//!     }).await.unwrap();
-//! }).await;
-//! ```
-//!
-//! Capture the current span and instrument the spawned future explicitly
-//! to restore attribution:
-//!
-//! ```rust,ignore
-//! use tracing::Instrument;
-//!
-//! queryhound.scope("operation").run(async {
-//!     let span = tracing::Span::current();
-//!     tokio::spawn(async {
-//!         execute_query().await; // now counted toward "operation"
-//!     }.instrument(span)).await.unwrap();
-//! }).await;
-//! ```
-//!
-//! QueryHound does not, and will not, automatically instrument
-//! `tokio::spawn` for you.
+//! - [`guide::setup`]: installation, subscriber setup, filters, multiple
+//!   instances.
+//! - [`guide::scopes`]: application and test usage, [`ScopedOutput`],
+//!   nested scopes, spawned tasks.
+//! - [`guide::detection`]: configuration, query budgets, canonicalization,
+//!   reports, false positives, known limitations.
+//! - [`guide::compatibility`]: supported SQLx and Rust versions.
+//! - [`guide::privacy`]: what QueryHound captures, safety guarantees.
 //!
 //! # What QueryHound does *not* do
 //!
-//! This is a focused MVP. It does not parse SQL into an AST, recommend
-//! eager-loading strategies, inspect query plans, proxy your database
-//! connection, or integrate with OpenTelemetry/Prometheus/Sentry. See the
-//! README for the full list of non-goals and the project roadmap.
-//!
-//! # Privacy
-//!
-//! QueryHound does not capture SQLx bind parameter values, connection
-//! strings, or credentials. It only reads the fields SQLx's own
-//! query-logging tracing event already exposes: the SQL text (as SQLx
-//! recorded it, with placeholders in place of bound values), row counts,
-//! and durations.
-//!
-//! QueryHound **does** capture the SQL statement text exactly as SQLx
-//! recorded it. If your application builds SQL by interpolating values
-//! directly into the statement string rather than binding them, those
-//! interpolated values -- potentially including sensitive data -- will
-//! appear in `QueryReport`s. Prefer bound parameters, and treat reports as
-//! potentially sensitive diagnostic artifacts. QueryHound cannot sanitize
-//! arbitrary dynamically generated SQL. See the README's "SQL privacy"
-//! section for examples.
-//!
-//! # Row-count semantics
-//!
-//! [`QueryGroup::total_rows_returned`] and
-//! [`QueryGroup::total_rows_affected`] are independent, driver-provided
-//! metrics that are never combined or used for classification: SQLite, for
-//! example, reports a non-zero `rows_affected` for a plain `SELECT`. See
-//! [`QueryGroup`]'s documentation.
-//!
-//! # SQLx compatibility
-//!
-//! QueryHound 0.3.x is tested against SQLx 0.8.x and 0.9.x.
-//!
-//! QueryHound observes SQLx tracing events and does not depend directly on
-//! SQLx public types. Changes to SQLx's tracing targets or field names may
-//! require a QueryHound compatibility update.
-//!
-//! | QueryHound  | Tested SQLx  | Status     |
-//! |-------------|--------------|------------|
-//! | 0.3.x       | 0.8.6, 0.9.1 | Supported  |
-//! | 0.1.x–0.2.x | 0.8.6        | Superseded |
-//!
-//! It reads the `sqlx::query` tracing target and the `db.statement`,
-//! `summary`, `rows_affected`, `rows_returned`, and `elapsed_secs` fields
-//! emitted by `sqlx_core::logger::QueryLogger`. See the README for the
-//! full compatibility notes, including how QueryHound reconstructs the
-//! statement text when SQLx leaves `db.statement` empty.
+//! QueryHound is deliberately focused. It does not parse SQL into an AST,
+//! recommend eager-loading strategies, inspect query plans, proxy your
+//! database connection, install a tracing subscriber, or integrate with
+//! OpenTelemetry/Prometheus/Sentry. It never captures bind parameter
+//! values, but it does capture the SQL text, so treat reports as
+//! potentially sensitive (see [`guide::privacy`]).
 
 mod config;
 mod detector;
 mod event;
 pub mod fingerprint;
+pub mod guide;
 mod layer;
 mod report;
 mod scope;
