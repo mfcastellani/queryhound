@@ -25,7 +25,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tracing::Instrument;
 
-use crate::config::{QueryHoundBuilder, QueryHoundConfig};
+#[cfg(feature = "regex")]
+use crate::config::IgnoredRegexPattern;
+use crate::config::{QueryHoundBuilder, QueryHoundConfig, RepetitionAllowance};
 use crate::detector::Aggregator;
 use crate::event::QueryEvent;
 use crate::report::QueryReport;
@@ -258,8 +260,7 @@ impl QueryHound {
         ScopeBuilder {
             hound: self,
             name: name.into(),
-            repetition_threshold: None,
-            query_budget: None,
+            config: self.config.clone(),
         }
     }
 
@@ -267,7 +268,7 @@ impl QueryHound {
     ///
     /// Every scope started from this handle uses this configuration,
     /// except for whatever a scope-level override (for example,
-    /// [`ScopeBuilder::repetition_threshold`]) replaces for that one scope.
+    /// [`ScopeBuilder::repetition_threshold`]) changes for that one scope.
     pub fn config(&self) -> &QueryHoundConfig {
         &self.config
     }
@@ -334,8 +335,8 @@ impl<T> ScopedOutput<T> {
 pub struct ScopeBuilder<'a> {
     hound: &'a QueryHound,
     name: String,
-    repetition_threshold: Option<usize>,
-    query_budget: Option<usize>,
+    /// The handle's configuration, with this scope's overrides applied.
+    config: QueryHoundConfig,
 }
 
 impl ScopeBuilder<'_> {
@@ -381,7 +382,71 @@ impl ScopeBuilder<'_> {
     /// # }
     /// ```
     pub fn repetition_threshold(mut self, threshold: usize) -> Self {
-        self.repetition_threshold = Some(threshold.max(1));
+        self.config.repetition_threshold = threshold.max(1);
+        self
+    }
+
+    /// Lets statements whose canonical form contains `pattern` repeat up
+    /// to `maximum_executions` times in this scope, in addition to the
+    /// handle's own allowances. See
+    /// [`QueryHoundBuilder::allow_repetition`].
+    ///
+    /// A `maximum_executions` of `0` is clamped to `1`, like
+    /// [`repetition_threshold`](Self::repetition_threshold).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use queryhound::QueryHound;
+    ///
+    /// # async fn render_dashboard() {}
+    /// # async fn run() {
+    /// let (queryhound, _layer) = QueryHound::builder().build().unwrap();
+    ///
+    /// // Each widget checks the feature flag table on purpose.
+    /// let scoped = queryhound
+    ///     .scope("render dashboard")
+    ///     .allow_repetition("FROM feature_flags", 12)
+    ///     .run(render_dashboard())
+    ///     .await;
+    ///
+    /// scoped.report.assert_clean();
+    /// # }
+    /// ```
+    pub fn allow_repetition(
+        mut self,
+        pattern: impl Into<String>,
+        maximum_executions: usize,
+    ) -> Self {
+        self.config
+            .repetition_allowances
+            .push(RepetitionAllowance::new(
+                pattern.into(),
+                maximum_executions.max(1),
+            ));
+        self
+    }
+
+    /// Ignores statements whose canonical form contains `pattern` in this
+    /// scope, in addition to the handle's own ignore patterns. See
+    /// [`QueryHoundBuilder::ignore_statement`].
+    pub fn ignore_statement(mut self, pattern: impl Into<String>) -> Self {
+        self.config.ignored_patterns.push(pattern.into());
+        self
+    }
+
+    /// Ignores statements whose canonical form matches `regex` in this
+    /// scope, in addition to the handle's own ignore patterns. See
+    /// [`QueryHoundBuilder::ignore_statement_regex`].
+    ///
+    /// Takes an already compiled [`regex::Regex`], so this cannot fail.
+    /// Requires the `regex` crate feature.
+    #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+    pub fn ignore_statement_regex(mut self, regex: regex::Regex) -> Self {
+        self.config
+            .ignored_regex_patterns
+            .push(IgnoredRegexPattern::from_regex(regex));
         self
     }
 
@@ -411,7 +476,7 @@ impl ScopeBuilder<'_> {
     /// # }
     /// ```
     pub fn query_budget(mut self, budget: usize) -> Self {
-        self.query_budget = Some(budget);
+        self.config.query_budget = Some(budget);
         self
     }
 
@@ -451,16 +516,8 @@ impl ScopeBuilder<'_> {
         let ScopeBuilder {
             hound,
             name,
-            repetition_threshold,
-            query_budget,
+            config,
         } = self;
-        let mut config = hound.config.clone();
-        if let Some(threshold) = repetition_threshold {
-            config.repetition_threshold = threshold;
-        }
-        if query_budget.is_some() {
-            config.query_budget = query_budget;
-        }
         let registry = Arc::clone(&hound.registry);
         let scope_id = registry.begin(name.clone(), config.clone());
 
@@ -582,10 +639,10 @@ mod tests {
     }
 
     #[test]
-    fn maximum_queries_per_scope_truncates_and_preserves_earlier_events() {
+    fn analysis_limit_truncates_and_preserves_earlier_events() {
         let registry = ScopeRegistry::new();
         let config = QueryHoundConfig {
-            maximum_queries_per_scope: 2,
+            analysis_limit: 2,
             ..QueryHoundConfig::default()
         };
         let id = registry.begin("scope".to_owned(), config);
@@ -716,7 +773,10 @@ mod tests {
             !scoped.report.is_clean(),
             "a threshold override of 0 must be clamped to 1, not silently ignored"
         );
-        assert_eq!(scoped.report.violations[0].threshold, 1);
+        assert!(matches!(
+            scoped.report.violations[0],
+            crate::QueryViolation::RepeatedSelect { threshold: 1, .. }
+        ));
     }
 
     #[tokio::test]
@@ -754,12 +814,98 @@ mod tests {
             .query_budget(2)
             .run(record_three())
             .await;
-        assert_eq!(over.report.violations.len(), 1);
         assert_eq!(
-            over.report.violations[0].kind,
-            crate::ViolationKind::QueryBudgetExceeded
+            over.report.violations,
+            vec![crate::QueryViolation::QueryBudgetExceeded {
+                queries: 3,
+                budget: 2
+            }]
         );
-        assert_eq!(over.report.violations[0].threshold, 2);
+    }
+
+    #[tokio::test]
+    async fn scope_level_ignores_and_allowances_add_to_the_handle_ones() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .repetition_threshold(1)
+            .ignore_statement("FROM audit")
+            .build()
+            .expect("valid config");
+
+        let record = |statements: &'static [&'static str]| {
+            let registry = &queryhound.registry;
+            async move {
+                let scope_id = registry.sole_active_scope();
+                for statement in statements {
+                    registry.record(
+                        scope_id,
+                        QueryEvent {
+                            statement: (*statement).to_owned(),
+                            summary: None,
+                            rows_affected: None,
+                            rows_returned: None,
+                            elapsed: None,
+                        },
+                    );
+                }
+            }
+        };
+        const STATEMENTS: &[&str] = &[
+            "SELECT * FROM audit",
+            "SELECT * FROM audit",
+            "SELECT * FROM flags",
+            "SELECT * FROM flags",
+            "SELECT * FROM cache",
+            "SELECT * FROM cache",
+        ];
+
+        let scoped = queryhound
+            .scope("overrides")
+            .ignore_statement("FROM cache")
+            .allow_repetition("FROM flags", 2)
+            .run(record(STATEMENTS))
+            .await;
+        scoped.report.assert_clean();
+        assert_eq!(scoped.report.groups.len(), 1, "audit and cache are ignored");
+
+        let plain = queryhound
+            .scope("no overrides")
+            .run(record(STATEMENTS))
+            .await;
+        assert_eq!(
+            plain.report.violations.len(),
+            2,
+            "overrides apply to their own scope only"
+        );
+    }
+
+    #[cfg(feature = "regex")]
+    #[tokio::test]
+    async fn scope_level_regex_ignores_apply() {
+        let (queryhound, _layer) = QueryHoundBuilder::default()
+            .repetition_threshold(1)
+            .build()
+            .expect("valid config");
+        let scoped = queryhound
+            .scope("regex")
+            .ignore_statement_regex(regex::Regex::new(r"(?i)^select pg_").unwrap())
+            .run(async {
+                let registry = &queryhound.registry;
+                let scope_id = registry.sole_active_scope();
+                for _ in 0..3 {
+                    registry.record(
+                        scope_id,
+                        QueryEvent {
+                            statement: "select pg_sleep(0)".to_owned(),
+                            summary: None,
+                            rows_affected: None,
+                            rows_returned: None,
+                            elapsed: None,
+                        },
+                    );
+                }
+            })
+            .await;
+        assert!(scoped.report.groups.is_empty());
     }
 
     #[tokio::test]

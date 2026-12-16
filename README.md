@@ -43,13 +43,15 @@ reported.
 
 ```toml
 [dependencies]
-queryhound = "0.4"
+queryhound = "0.5"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
 
 QueryHound doesn't depend on SQLx; your application keeps its own `sqlx`
-dependency.
+dependency. Optional features: `regex` (regex ignore patterns), `serde`
+(export reports as JSON) and `tower` (a scope per request in axum and other
+Tower servers).
 
 ## Quick start
 
@@ -103,10 +105,16 @@ Scope summary:
 
 `Executed from` lists the `tracing` spans the query ran under, such as
 functions marked `#[tracing::instrument]`. To also fail when a scope runs
-too many queries in total, give it a budget:
+too many queries in total, give it a budget; to let a statement that is
+*meant* to repeat run more often, give it an allowance:
 
 ```rust,ignore
-queryhound.scope("list users").query_budget(3).run(list_users(&pool)).await
+queryhound
+    .scope("list users")
+    .query_budget(3)                           // at most 3 queries in total
+    .allow_repetition("FROM feature_flags", 20) // this lookup may repeat
+    .run(list_users(&pool))
+    .await
 ```
 
 `examples/basic.rs` is a complete, runnable version against an in-memory
@@ -120,15 +128,16 @@ SQLite database: `cargo run --example basic`.
   [Setup guide][setup]
 - **In tests, share one `QueryHound`** across the process (for example,
   behind a `OnceLock`), since the global subscriber can only be installed
-  once. [Test usage][tests]
+  once, and build it with `.require_observation(true)` so a scope the layer
+  never saw fails instead of passing vacuously. [Test usage][tests]
+- **Adopting it in an existing codebase?** A [baseline][baselines] makes
+  tests fail only on *new* probable N+1 queries.
 - **`tokio::spawn` doesn't inherit the scope.** Instrument spawned futures
   with `tracing::Span::current()`. [Spawned tasks][spawn]
 - **Don't disable SQLx's statement logging**
-  (`disable_statement_logging()`): QueryHound reads SQLx's own query
-  events, and every report is clean without them. Filter your `fmt` layer
-  instead. In tests, also `assert!(report.observed)`, which catches a layer
-  that isn't installed or a filter that hides QueryHound's scope span.
-  [Filters and observation][observing]
+  (`disable_statement_logging()`, or SeaORM's `sqlx_logging(false)`):
+  QueryHound reads SQLx's own query events, and every report is clean
+  without them. Filter your `fmt` layer instead. [Filters and observation][observing]
 - **SQL text is captured, bind values are not.** Values interpolated into
   the SQL string can appear in reports. [Privacy][privacy]
 
@@ -137,17 +146,20 @@ SQLite database: `cargo run --example basic`.
 The [guide on docs.rs][guide] covers everything else:
 
 - [Setup][setup]: subscriber setup, filters, multiple instances.
-- [Scopes][scopes]: application and test usage, nested scopes, spawned tasks.
-- [Detection][detection]: configuration reference, query budgets,
-  canonicalization, reports, false positives, known limitations.
-- [Compatibility][compat]: supported SQLx and Rust versions.
+- [Scopes][scopes]: application and test usage, per-request scopes with
+  axum/Tower, nested scopes, spawned tasks.
+- [Detection][detection]: configuration reference, repetition allowances,
+  query budgets, canonicalization, reports, JSON export, baselines, false
+  positives, known limitations.
+- [Compatibility][compat]: supported SQLx and Rust versions, SeaORM.
 - [Privacy and safety][privacy].
 
 ## Compatibility
 
 | QueryHound  | Tested SQLx  | Status      |
 |-------------|--------------|-------------|
-| 0.4.x       | 0.8.6, 0.9.1 | Supported   |
+| 0.5.x       | 0.8.6, 0.9.1 | Supported   |
+| 0.4.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.3.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.1.x–0.2.x | 0.8.6        | Superseded  |
 
@@ -156,11 +168,11 @@ changes, always listed in the [changelog](CHANGELOG.md).
 
 ## Roadmap
 
-- Axum/Tower middleware that opens a scope per request.
-- An optional `serde` feature to export reports as structured data.
-- Baseline/snapshot testing, so CI fails only on *new* N+1 patterns.
-- Per-pattern repetition allowances (`allow_repetition(pattern, n)`).
-- A `DATABASE_URL`-gated PostgreSQL integration test.
+0.5 is meant to be the last release with breaking API changes before 1.0.
+Toward 1.0: a release candidate to freeze the API, deciding whether
+`require_observation` becomes the default, written stability policies
+(SemVer, MSRV, supported SQLx versions), fuzzing of the SQL normalization,
+benchmarks of the per-query cost, and MySQL integration tests.
 
 Not planned: eager-loading recommendations, `EXPLAIN` inspection, database
 proxies or wire-protocol interception, procedural macros, automatic
@@ -175,6 +187,7 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [setup]: https://docs.rs/queryhound/latest/queryhound/guide/setup/index.html
 [observing]: https://docs.rs/queryhound/latest/queryhound/guide/setup/index.html#keep-sqlx-statement-logging-on
 [tests]: https://docs.rs/queryhound/latest/queryhound/guide/scopes/index.html#test-usage
+[baselines]: https://docs.rs/queryhound/latest/queryhound/guide/detection/index.html#baselines
 [spawn]: https://docs.rs/queryhound/latest/queryhound/guide/scopes/index.html#spawned-tasks
 [scopes]: https://docs.rs/queryhound/latest/queryhound/guide/scopes/index.html
 [detection]: https://docs.rs/queryhound/latest/queryhound/guide/detection/index.html

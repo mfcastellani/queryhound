@@ -5,6 +5,113 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-16
+
+0.5 is meant to be the last release with breaking API changes before 1.0.
+See "Migrating from 0.4" at the end of this section.
+
+### Breaking changes
+
+- `QueryViolation` is now an enum whose variants carry their own data,
+  instead of a struct whose `statement`, `executions` and `threshold`
+  fields meant different things for each kind (budget and limit
+  violations used to put a made-up sentence in `statement`). Its variants
+  are `RepeatedSelect { statement, canonical_statement, grouping_key,
+  executions, threshold, origins }`, `QueryBudgetExceeded { queries,
+  budget }`, `AnalysisLimitReached { analyzed, limit }` and the new
+  `NotObserved {}`; the enum and every variant are `#[non_exhaustive]`.
+  `QueryViolation::kind()` returns the data-less `ViolationKind`, which
+  keeps working for filtering and comparisons.
+- `QueryHoundConfig::maximum_queries_per_scope` is renamed to
+  `analysis_limit`, to set it apart from `query_budget`: it bounds how much
+  work one scope can cost, it is not an expectation about your code.
+  `QueryHoundBuilder::maximum_queries_per_scope` still works but is
+  deprecated in favor of `analysis_limit`; `ConfigError::ZeroMaximumQueriesPerScope`
+  is now `ConfigError::ZeroAnalysisLimit`; `ViolationKind::QueryLimitExceeded`
+  is now `ViolationKind::AnalysisLimitReached`, and its report line reads
+  "Analysis limit reached: ...".
+- Violations are now ordered by kind: `NotObserved`, then repeated
+  `SELECT`s (by executions, descending), then `QueryBudgetExceeded`, then
+  `AnalysisLimitReached`. Budget and limit violations used to be sorted
+  among the repeated `SELECT`s by their counts.
+- `QueryEvent` is no longer public. No public API accepted or returned it.
+- With `normalize_literals(true)`, `IN` lists made only of literals and
+  placeholders now collapse to one group whatever their length
+  (`IN ($1, $2)` and `IN ($1, $2, $3)`).
+- PostgreSQL dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) and escape
+  strings (`E'it\'s'`) are now recognized as quoted: their content is no
+  longer whitespace-collapsed, lowercased for grouping or scanned for
+  comments and write keywords, and `normalize_literals` replaces them with
+  `?`. Statements containing them may group differently.
+
+### Added
+
+- Repetition allowances: `QueryHoundBuilder::allow_repetition(pattern, n)`
+  and `ScopeBuilder::allow_repetition(pattern, n)` let statements whose
+  canonical form contains `pattern` repeat up to `n` times, instead of the
+  repetition threshold. Unlike an ignore pattern, the statement stays
+  tracked and is still reported past its allowance. New
+  `QueryHoundConfig::repetition_allowances` field, `RepetitionAllowance`
+  type and `ConfigError::ZeroRepetitionAllowance` error.
+- Per-scope ignore patterns: `ScopeBuilder::ignore_statement(pattern)`
+  and, with the `regex` feature, `ScopeBuilder::ignore_statement_regex`,
+  which takes an already compiled `regex::Regex`.
+- `QueryHoundBuilder::require_observation(true)` (and
+  `QueryHoundConfig::require_observation`): a scope no layer of its
+  instance saw gets a `QueryViolation::NotObserved`, so a misconfigured
+  subscriber fails tests instead of letting them pass vacuously.
+- Baselines, to fail only on new probable N+1 queries: `Baseline` (a set of
+  scope name and grouping key pairs stored as plain, sorted text, with
+  `load`, `save`, `parse`, `append_report`, `insert_report`, ...),
+  `BaselineError`, `QueryReport::apply_baseline` and the
+  `QueryReport::baselined` field.
+- `QueryReport::warn_if_not_clean()`: logs an unclean report as a `WARN`
+  event at target `queryhound::report`, for applications where a panic is
+  not an option.
+- `serde` feature: `Serialize` and `Deserialize` for `QueryReport`,
+  `QueryGroup`, `QueryViolation` (tagged with a `kind` field) and
+  `ViolationKind`. Durations are numbers of seconds, in
+  `total_elapsed_secs` and `maximum_elapsed_secs`.
+- `tower` feature: `queryhound::tower::ScopeLayer`, Tower middleware (for
+  axum, tonic, ...) that runs every request in its own scope and hands its
+  report to a callback, by default `warn_if_not_clean`.
+- `fingerprint::grouping_key(sql, normalize_literals)` is now public, and
+  each group's key is in `QueryGroup::grouping_key` (and in
+  `QueryViolation::RepeatedSelect`), to see and debug how statements are
+  grouped.
+- `QueryReport`, `QueryGroup` and `QueryViolation` now implement
+  `PartialEq` and `Eq`; `ViolationKind` implements `Hash`.
+- A PostgreSQL integration test (`tests/postgres_integration.rs`, run when
+  `DATABASE_URL` is set) and a CI job running it against PostgreSQL 17.
+- CI jobs for `cargo-semver-checks`, `cargo-deny` (with a new `deny.toml`)
+  and a docs.rs-identical documentation build (nightly, `--cfg docsrs`).
+
+### Changed
+
+- The documentation covers the new features (allowances, per-scope
+  overrides, JSON export, baselines, per-request scopes) and SeaORM: its
+  default `sqlx_logging(true)` logs statements at `INFO`, which QueryHound
+  sees, while `sqlx_logging(false)` leaves it nothing to observe. It also
+  states that the `Display` text of reports is not stable.
+- `examples/basic.rs` now uses `require_observation(true)` and
+  demonstrates a repetition allowance.
+
+### Migrating from 0.4
+
+- Reading violation data: replace field access with a pattern match, for
+  example `if let QueryViolation::RepeatedSelect { statement, executions,
+  .. } = violation`. Replace `violation.kind == ViolationKind::X` with
+  `violation.kind() == ViolationKind::X`.
+- `ViolationKind::QueryLimitExceeded` → `ViolationKind::AnalysisLimitReached`;
+  `ConfigError::ZeroMaximumQueriesPerScope` → `ConfigError::ZeroAnalysisLimit`;
+  `config.maximum_queries_per_scope` → `config.analysis_limit`;
+  `.maximum_queries_per_scope(n)` → `.analysis_limit(n)` (the old builder
+  method still compiles, with a deprecation warning).
+- `assert!(report.observed)` in tests can become
+  `.require_observation(true)` on the shared `QueryHound`.
+- If you used `QueryEvent`, there is no replacement: it was never part of
+  any public API's input or output.
+
 ## [0.4.0] - 2026-12-15
 
 ### Breaking changes

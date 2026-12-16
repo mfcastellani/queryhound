@@ -1,0 +1,27 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# Run locally with `cargo deny check`.
+
+[graph]
+all-features = true
+# Only what dependents of QueryHound compile: dev-dependencies (SQLx,
+# tokio, ...) are not shipped to them.
+exclude-dev = true
+
+[advisories]
+# RustSec advisories. Unmaintained crates are reported only when they are
+# direct dependencies, which QueryHound can actually replace.
+unmaintained = "workspace"
+
+[licenses]
+# Every license here is permissive and compatible with QueryHound's own
+# `MIT OR Apache-2.0`.
+allow = ["MIT", "Apache-2.0", "Unlicense", "Unicode-3.0"]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

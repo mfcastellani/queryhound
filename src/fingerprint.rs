@@ -8,10 +8,12 @@
 //! whitespace, comments, a trailing semicolon, repeated whitespace) while
 //! leaving quoted content untouched.
 //!
-//! Statements are grouped by a key derived from this canonical form, which
-//! is additionally lowercased outside quotes (and, with
-//! [`normalize_literals`](crate::QueryHoundConfig::normalize_literals), has
-//! its literals replaced). See
+//! Statements are grouped by [`grouping_key`], derived from this canonical
+//! form: additionally lowercased outside quotes (and, with
+//! [`normalize_literals`](crate::QueryHoundConfig::normalize_literals), with
+//! its literals replaced). Both functions are public so you can see how
+//! QueryHound will group a statement, for example to write an ignore
+//! pattern or to debug a grouping. See
 //! [Statement canonicalization and grouping](crate::guide::detection#statement-canonicalization-and-grouping).
 
 /// Produces the canonical form of a SQL statement: the form shown in
@@ -28,9 +30,11 @@
 /// - Removes a single trailing semicolon (and any whitespace before it).
 /// - Collapses runs of ASCII whitespace outside of quoted regions into a
 ///   single space.
-/// - Preserves the contents of single-quoted string literals and
-///   double-quoted identifiers verbatim, including any whitespace and any
-///   comment-like text they contain.
+/// - Preserves quoted regions verbatim, including any whitespace and any
+///   comment-like text they contain: single-quoted string literals
+///   (`'it''s'`), PostgreSQL escape strings (`E'it\'s'`), PostgreSQL
+///   dollar-quoted strings (`$$...$$`, `$fn$...$fn$`) and double-quoted
+///   identifiers.
 ///
 /// It does **not** lowercase the statement, reorder clauses, or replace
 /// literal values. Two statements that are semantically equivalent but
@@ -50,85 +54,50 @@
 /// assert_eq!(a, c);
 /// ```
 pub fn canonicalize(sql: &str) -> String {
-    let trimmed = sql.trim();
+    let sql = sql.trim();
 
-    let mut out = String::with_capacity(trimmed.len());
-    let mut chars = trimmed.chars().peekable();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
+    let mut out = String::with_capacity(sql.len());
     let mut pending_space = false;
+    // The last character consumed outside a quoted region, to tell where
+    // an `E'...'` string or a dollar quote can start.
+    let mut previous: Option<char> = None;
+    let mut index = 0;
 
-    while let Some(c) = chars.next() {
-        if in_single_quote {
-            out.push(c);
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    // Escaped quote ('') inside a string literal.
-                    out.push(chars.next().expect("peeked char must exist"));
-                } else {
-                    in_single_quote = false;
-                }
-            }
-            continue;
-        }
-
-        if in_double_quote {
-            out.push(c);
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    // Escaped quote ("") inside a quoted identifier.
-                    out.push(chars.next().expect("peeked char must exist"));
-                } else {
-                    in_double_quote = false;
-                }
-            }
-            continue;
-        }
-
-        if c == '\'' {
+    while let Some(c) = sql[index..].chars().next() {
+        if let Some((_, end)) = quoted_region(sql, index, previous) {
             flush_pending_space(&mut out, &mut pending_space);
-            in_single_quote = true;
-            out.push(c);
+            out.push_str(&sql[index..end]);
+            previous = sql[..end].chars().next_back();
+            index = end;
             continue;
         }
 
-        if c == '"' {
-            flush_pending_space(&mut out, &mut pending_space);
-            in_double_quote = true;
-            out.push(c);
-            continue;
-        }
-
-        if c == '-' && chars.peek() == Some(&'-') {
+        let rest = &sql[index..];
+        let comment_end = if rest.starts_with("--") {
             // Line comment: runs up to and including the next newline.
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    break;
-                }
-            }
+            Some(
+                rest.find('\n')
+                    .map_or(sql.len(), |offset| index + offset + 1),
+            )
+        } else {
+            // Block comment: runs up to and including the next `*/`,
+            // searched after the opening `/*`, so `/*/` does not close it.
+            rest.strip_prefix("/*").map(|body| {
+                body.find("*/")
+                    .map_or(sql.len(), |offset| index + 2 + offset + 2)
+            })
+        };
+        if let Some(end) = comment_end {
             if !out.is_empty() {
                 pending_space = true;
             }
+            previous = Some(' ');
+            index = end;
             continue;
         }
 
-        if c == '/' && chars.peek() == Some(&'*') {
-            // Block comment: runs up to and including the next `*/`. The
-            // opening `*` is consumed first, so `/*/` does not close it.
-            chars.next();
-            let mut previous = None;
-            for next in chars.by_ref() {
-                if previous == Some('*') && next == '/' {
-                    break;
-                }
-                previous = Some(next);
-            }
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-
+        index += c.len_utf8();
+        previous = Some(c);
         if c.is_ascii_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
@@ -159,100 +128,273 @@ fn flush_pending_space(out: &mut String, pending_space: &mut bool) {
     }
 }
 
-/// Derives the key statements are grouped by from a statement's
-/// [canonical](canonicalize) form.
-///
-/// Outside quoted regions, ASCII letters are lowercased, so `SELECT` and
-/// `select` share a group. That is safe without a full SQL parser because
-/// the scan already knows where quotes are: keywords are case-insensitive,
-/// and unquoted identifiers are case-insensitive in PostgreSQL and SQLite.
-/// Single-quoted string literals and double-quoted identifiers are kept
-/// verbatim.
-///
-/// With `normalize_literals`, every single-quoted string literal and every
-/// numeric literal is also replaced by `?`, so statements that interpolate
-/// different values into the SQL text share a group. Digits that are part
-/// of an identifier (`t1`) or a placeholder (`$1`) are not literals.
-///
-/// The key is internal: reports show the canonical form, and ignore
-/// patterns are matched against the canonical form, never against this key.
-pub(crate) fn grouping_key(canonical: &str, normalize_literals: bool) -> String {
-    let mut out = String::with_capacity(canonical.len());
-    let mut chars = canonical.chars().peekable();
-    // The last character consumed outside a literal, to tell a numeric
-    // literal (`= 1`) from digits inside an identifier or placeholder.
-    let mut previous: Option<char> = None;
+/// What kind of quoted region [`quoted_region`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quoted {
+    /// A string literal: `'...'`, `E'...'` or a dollar-quoted `$$...$$`.
+    String,
+    /// A double-quoted identifier: `"..."`.
+    Identifier,
+}
 
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            if !normalize_literals {
-                out.push(c);
+/// If a quoted region starts at byte `start` of `sql`, returns its kind and
+/// the byte index just past its end (the end of `sql` if it is never
+/// closed). `previous` is the character before `start`, outside any quoted
+/// region.
+///
+/// Recognized regions:
+///
+/// - `'...'`, where `''` is an escaped quote;
+/// - `E'...'` (PostgreSQL escape strings), where `\` also escapes the next
+///   character, so `E'it\'s'` is one string;
+/// - `"..."`, where `""` is an escaped quote;
+/// - `$$...$$` and `$tag$...$tag$` (PostgreSQL dollar quoting), with no
+///   escapes at all. A tag cannot start with a digit, so `$1` is a
+///   placeholder, not a dollar quote.
+///
+/// `E'` and `$` only start a region when they don't continue an identifier
+/// (`type'`, `foo$bar$`).
+fn quoted_region(sql: &str, start: usize, previous: Option<char>) -> Option<(Quoted, usize)> {
+    let rest = &sql[start..];
+    let continues_identifier = previous.is_some_and(is_identifier_char);
+    let end = match rest.chars().next()? {
+        '\'' => (Quoted::String, closing_quote_end(rest, 1, '\'', false)),
+        '"' => (Quoted::Identifier, closing_quote_end(rest, 1, '"', false)),
+        'e' | 'E' if !continues_identifier && rest[1..].starts_with('\'') => {
+            (Quoted::String, closing_quote_end(rest, 2, '\'', true))
+        }
+        '$' if !continues_identifier => {
+            let tag = &rest[..dollar_tag_len(rest)?];
+            let end = rest[tag.len()..]
+                .find(tag)
+                .map_or(rest.len(), |offset| tag.len() + offset + tag.len());
+            (Quoted::String, end)
+        }
+        _ => return None,
+    };
+    Some((end.0, start + end.1))
+}
+
+/// The byte index in `rest` just past the `quote` that closes a region
+/// whose content starts at byte `from`, or `rest.len()` if it is never
+/// closed. A doubled `quote` is an escaped quote; with `backslash_escapes`,
+/// a backslash escapes whatever character follows it.
+fn closing_quote_end(rest: &str, from: usize, quote: char, backslash_escapes: bool) -> usize {
+    let mut chars = rest[from..].char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
+        if backslash_escapes && c == '\\' {
+            chars.next();
+        } else if c == quote {
+            if chars.peek().is_some_and(|&(_, next)| next == quote) {
+                chars.next();
+            } else {
+                return from + offset + c.len_utf8();
             }
-            // Copy (or skip) through the closing quote; `''` is an escaped
-            // quote inside the literal, not its end.
-            while let Some(next) = chars.next() {
-                if !normalize_literals {
-                    out.push(next);
-                }
-                if next == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        let escaped = chars.next().expect("peeked char must exist");
-                        if !normalize_literals {
-                            out.push(escaped);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if normalize_literals {
+        }
+    }
+    rest.len()
+}
+
+/// If `rest` starts with a dollar-quote opening tag (`$$` or `$tag$`),
+/// returns its length in bytes, both `$` included.
+fn dollar_tag_len(rest: &str) -> Option<usize> {
+    for (offset, c) in rest.char_indices().skip(1) {
+        if c == '$' {
+            return Some(offset + 1);
+        }
+        let valid = if offset == 1 {
+            c.is_alphabetic() || c == '_'
+        } else {
+            c.is_alphanumeric() || c == '_'
+        };
+        if !valid {
+            return None;
+        }
+    }
+    None
+}
+
+/// Derives the key statements are grouped by from a SQL statement: the
+/// value of [`QueryGroup::grouping_key`](crate::QueryGroup::grouping_key).
+///
+/// The statement is first [canonicalized](canonicalize). Then, outside
+/// quoted regions, ASCII letters are lowercased, so `SELECT` and `select`
+/// share a group. That is safe without a full SQL parser because the scan
+/// already knows where quotes are: keywords are case-insensitive, and
+/// unquoted identifiers are case-insensitive in PostgreSQL and SQLite.
+/// String literals and double-quoted identifiers are kept verbatim.
+///
+/// With `normalize_literals` (see
+/// [`QueryHoundConfig::normalize_literals`](crate::QueryHoundConfig::normalize_literals)):
+///
+/// - every string literal (`'...'`, `E'...'`, `$$...$$`) and every numeric
+///   literal is replaced by `?`. Digits that are part of an identifier
+///   (`t1`) or a placeholder (`$1`) are not literals;
+/// - an `IN` list made only of literals and placeholders becomes
+///   `in (...)`, whatever its length, so `IN ($1, $2)` and
+///   `IN ($1, $2, $3)` share a group.
+///
+/// The exact key may change between QueryHound releases when grouping
+/// improves, so don't store keys across upgrades (a
+/// [`Baseline`](crate::Baseline) file may need regenerating).
+///
+/// # Examples
+///
+/// ```
+/// use queryhound::fingerprint::grouping_key;
+///
+/// assert_eq!(
+///     grouping_key("SELECT * FROM Users WHERE id = $1;", false),
+///     "select * from users where id = $1"
+/// );
+/// assert_eq!(
+///     grouping_key("SELECT * FROM users WHERE id IN (1, 2, 3) AND name = 'Ana'", true),
+///     "select * from users where id in (...) and name = ?"
+/// );
+/// ```
+pub fn grouping_key(sql: &str, normalize_literals: bool) -> String {
+    grouping_key_of_canonical(&canonicalize(sql), normalize_literals)
+}
+
+/// [`grouping_key`] for a statement that is already canonical.
+pub(crate) fn grouping_key_of_canonical(canonical: &str, normalize_literals: bool) -> String {
+    let mut out = String::with_capacity(canonical.len());
+    // The last character consumed outside a quoted region, to tell a
+    // numeric literal (`= 1`) from digits inside an identifier or
+    // placeholder, and where a quoted region can start.
+    let mut previous: Option<char> = None;
+    let mut index = 0;
+
+    while let Some(c) = canonical[index..].chars().next() {
+        if let Some((kind, end)) = quoted_region(canonical, index, previous) {
+            let region = &canonical[index..end];
+            if normalize_literals && kind == Quoted::String {
                 out.push('?');
+            } else if let Some(escape_string) = region.strip_prefix('E') {
+                // The `E` prefix is a keyword-like marker: lowercase it like
+                // any other unquoted letter.
+                out.push('e');
+                out.push_str(escape_string);
+            } else {
+                out.push_str(region);
             }
             previous = Some('\'');
+            index = end;
             continue;
         }
 
-        if c == '"' {
-            out.push(c);
-            while let Some(next) = chars.next() {
-                out.push(next);
-                if next == '"' {
-                    if chars.peek() == Some(&'"') {
-                        out.push(chars.next().expect("peeked char must exist"));
-                    } else {
-                        break;
-                    }
-                }
-            }
-            previous = Some('"');
-            continue;
-        }
-
+        let after = &canonical[index + c.len_utf8()..];
         let starts_number = c.is_ascii_digit()
-            || (c == '.' && chars.peek().is_some_and(|next| next.is_ascii_digit()));
+            || (c == '.'
+                && after
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_digit()));
         if normalize_literals && starts_number && !previous.is_some_and(is_identifier_char) {
             // Digits, a decimal point, an exponent (with its sign) and hex
             // digits all belong to the one literal.
             let mut last = c;
-            while let Some(&next) = chars.peek() {
+            let mut end = index + c.len_utf8();
+            for next in after.chars() {
                 let exponent_sign = matches!(next, '+' | '-') && matches!(last, 'e' | 'E');
                 if next.is_ascii_alphanumeric() || next == '.' || next == '_' || exponent_sign {
                     last = next;
-                    chars.next();
+                    end += next.len_utf8();
                 } else {
                     break;
                 }
             }
             out.push('?');
             previous = Some('0');
+            index = end;
             continue;
         }
 
         out.push(c.to_ascii_lowercase());
         previous = Some(c);
+        index += c.len_utf8();
+    }
+
+    if normalize_literals {
+        collapse_in_lists(&out)
+    } else {
+        out
+    }
+}
+
+/// Replaces every `in (...)` list made only of `?` literals and
+/// placeholders in a normalized grouping key with `in (...)`.
+///
+/// Runs on a key whose string literals are already `?`, so the only
+/// quoted regions left are double-quoted identifiers, which are skipped.
+fn collapse_in_lists(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut previous: Option<char> = None;
+    let mut index = 0;
+
+    while let Some(c) = key[index..].chars().next() {
+        let rest = &key[index..];
+        if c == '"' {
+            let end = index + closing_quote_end(rest, 1, '"', false);
+            out.push_str(&key[index..end]);
+            previous = Some('"');
+            index = end;
+            continue;
+        }
+        if rest.starts_with("in") && !previous.is_some_and(is_identifier_char) {
+            if let Some(list_len) = placeholder_list_len(&rest[2..]) {
+                out.push_str("in (...)");
+                previous = Some(')');
+                index += 2 + list_len;
+                continue;
+            }
+        }
+        out.push(c);
+        previous = Some(c);
+        index += c.len_utf8();
     }
 
     out
+}
+
+/// If `s` starts with an optional space and a parenthesized,
+/// comma-separated list of `?`, `?N` or `$N` items, returns the list's
+/// length in bytes, closing parenthesis included.
+fn placeholder_list_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let skip_space = |at: usize| {
+        if bytes.get(at) == Some(&b' ') {
+            at + 1
+        } else {
+            at
+        }
+    };
+
+    let mut at = skip_space(0);
+    if bytes.get(at) != Some(&b'(') {
+        return None;
+    }
+    at += 1;
+    loop {
+        at = skip_space(at);
+        match bytes.get(at) {
+            Some(b'?' | b'$') => at += 1,
+            _ => return None,
+        }
+        let digits_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if bytes[digits_start - 1] == b'$' && at == digits_start {
+            return None;
+        }
+        at = skip_space(at);
+        match bytes.get(at) {
+            Some(b',') => at += 1,
+            Some(b')') => return Some(at + 1),
+            _ => return None,
+        }
+    }
 }
 
 /// Whether `c` can continue an identifier or placeholder (`t1`, `$1`).
@@ -346,67 +488,55 @@ fn first_keyword(sql: &str) -> Option<&str> {
 fn contains_top_level_write_keyword(sql: &str) -> bool {
     const KEYWORDS: [&str; 3] = ["insert", "update", "delete"];
 
-    let mut chars = sql.char_indices().peekable();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
+    let mut previous: Option<char> = None;
+    let mut index = 0;
 
-    while let Some((idx, c)) = chars.next() {
-        if in_single_quote {
-            if c == '\'' {
-                in_single_quote = false;
-            }
+    while let Some(c) = sql[index..].chars().next() {
+        if let Some((_, end)) = quoted_region(sql, index, previous) {
+            previous = Some('\'');
+            index = end;
             continue;
         }
 
-        if in_double_quote {
-            if c == '"' {
-                in_double_quote = false;
+        let rest = &sql[index..];
+        if rest.starts_with("--") {
+            match rest.find('\n') {
+                Some(offset) => index += offset + 1,
+                None => break,
             }
+            previous = Some(' ');
+            continue;
+        }
+        if let Some(body) = rest.strip_prefix("/*") {
+            match body.find("*/") {
+                Some(offset) => index += 2 + offset + 2,
+                None => break,
+            }
+            previous = Some(' ');
             continue;
         }
 
-        match c {
-            '\'' => in_single_quote = true,
-            '"' => in_double_quote = true,
-            '-' if sql[idx..].starts_with("--") => match sql[idx..].find('\n') {
-                Some(offset) => skip_chars_until(&mut chars, idx + offset),
-                None => break,
-            },
-            '/' if sql[idx..].starts_with("/*") => match sql[idx..].find("*/") {
-                Some(offset) => skip_chars_until(&mut chars, idx + offset + 2),
-                None => break,
-            },
-            c if c.is_ascii_alphabetic() => {
-                let word_start = idx;
-                let mut word_end = idx + c.len_utf8();
-                while let Some(&(next_idx, next_c)) = chars.peek() {
-                    if next_c.is_ascii_alphanumeric() || next_c == '_' {
-                        word_end = next_idx + next_c.len_utf8();
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let word = &sql[word_start..word_end];
-                if KEYWORDS.iter().any(|kw| word.eq_ignore_ascii_case(kw)) {
-                    return true;
-                }
+        if c.is_ascii_alphabetic() {
+            let word_len = rest
+                .find(|next: char| !(next.is_ascii_alphanumeric() || next == '_'))
+                .unwrap_or(rest.len());
+            let word = &rest[..word_len];
+            if KEYWORDS
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+            {
+                return true;
             }
-            _ => {}
+            previous = word.chars().next_back();
+            index += word_len;
+            continue;
         }
+
+        previous = Some(c);
+        index += c.len_utf8();
     }
 
     false
-}
-
-/// Advances `chars` until it would next yield a byte index `>= target`.
-fn skip_chars_until(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, target: usize) {
-    while let Some(&(idx, _)) = chars.peek() {
-        if idx >= target {
-            break;
-        }
-        chars.next();
-    }
 }
 
 #[cfg(test)]
@@ -622,6 +752,118 @@ mod tests {
             grouping_key("SELECT a-1, b+2, -3 FROM t", true),
             "select a-?, b+?, -? from t"
         );
+    }
+
+    #[test]
+    fn dollar_quoted_strings_are_preserved_verbatim() {
+        assert_eq!(
+            canonicalize("SELECT $$it's   -- not a comment$$,   $fn$ a  $$ b $fn$ FROM t"),
+            "SELECT $$it's   -- not a comment$$, $fn$ a  $$ b $fn$ FROM t"
+        );
+        assert_eq!(
+            canonicalize("SELECT $$never   closed"),
+            "SELECT $$never   closed"
+        );
+    }
+
+    #[test]
+    fn placeholders_and_identifiers_with_dollars_are_not_dollar_quotes() {
+        assert_eq!(
+            canonicalize("SELECT * FROM t WHERE a = $1   AND b = $2"),
+            "SELECT * FROM t WHERE a = $1 AND b = $2"
+        );
+        assert_eq!(
+            canonicalize("SELECT foo$bar$   FROM t WHERE c = $name"),
+            "SELECT foo$bar$ FROM t WHERE c = $name"
+        );
+    }
+
+    #[test]
+    fn escape_strings_honor_backslash_escapes() {
+        assert_eq!(
+            canonicalize(r"SELECT E'it\'s   here'   FROM t"),
+            r"SELECT E'it\'s   here' FROM t"
+        );
+        assert_eq!(
+            canonicalize(r"SELECT e'\\'   FROM t"),
+            r"SELECT e'\\' FROM t",
+            "an escaped backslash does not escape the closing quote"
+        );
+        assert_eq!(
+            canonicalize("SELECT type'x'   FROM t"),
+            "SELECT type'x' FROM t",
+            "an identifier ending in e does not start an escape string"
+        );
+    }
+
+    #[test]
+    fn plain_strings_keep_backslashes_literal() {
+        // Standard-conforming strings: a backslash is an ordinary
+        // character, so this string ends right after it.
+        assert_eq!(
+            canonicalize(r"SELECT 'C:\'   ,   'x'"),
+            r"SELECT 'C:\' , 'x'"
+        );
+    }
+
+    #[test]
+    fn grouping_key_handles_dollar_quotes_and_escape_strings() {
+        assert_eq!(
+            grouping_key("SELECT $$A B$$, E'X\\'Y' FROM T", false),
+            "select $$A B$$, e'X\\'Y' from t"
+        );
+        assert_eq!(
+            grouping_key("SELECT $$A B$$, E'X\\'Y', $1 FROM T", true),
+            "select ?, ?, $1 from t"
+        );
+    }
+
+    #[test]
+    fn grouping_key_collapses_in_lists_when_normalizing() {
+        assert_eq!(
+            grouping_key("SELECT * FROM t WHERE id IN ($1, $2, $3)", true),
+            "select * from t where id in (...)"
+        );
+        assert_eq!(
+            grouping_key("SELECT * FROM t WHERE id IN (?)", true),
+            grouping_key("SELECT * FROM t WHERE id in (?,?, ?)", true)
+        );
+        assert_eq!(
+            grouping_key("SELECT * FROM t WHERE id IN (1, 2) AND k IN ('a')", true),
+            "select * from t where id in (...) and k in (...)"
+        );
+        assert_eq!(
+            grouping_key("SELECT * FROM t WHERE id IN ($1, $2)", false),
+            "select * from t where id in ($1, $2)",
+            "only with normalize_literals"
+        );
+    }
+
+    #[test]
+    fn grouping_key_leaves_other_lists_alone() {
+        assert_eq!(
+            grouping_key("SELECT * FROM t WHERE id IN (SELECT id FROM u)", true),
+            "select * from t where id in (select id from u)"
+        );
+        assert_eq!(
+            grouping_key("SELECT * FROM t WHERE (a, b) IN (($1, $2))", true),
+            "select * from t where (a, b) in (($1, $2))"
+        );
+        assert_eq!(
+            grouping_key("INSERT INTO t VALUES ($1, $2)", true),
+            "insert into t values ($1, $2)"
+        );
+        assert_eq!(
+            grouping_key(r#"SELECT "join (?)", login(?) FROM t"#, true),
+            r#"select "join (?)", login(?) from t"#,
+            "IN must be a whole word outside quotes"
+        );
+    }
+
+    #[test]
+    fn writable_cte_detection_skips_dollar_quoted_text() {
+        let canonical = canonicalize("WITH a AS (SELECT $$delete me$$ AS note) SELECT * FROM a");
+        assert_eq!(classify_statement(&canonical), StatementKind::Select);
     }
 
     #[test]

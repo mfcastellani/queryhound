@@ -12,7 +12,11 @@
 //!   [`queryhound::ScopedOutput`];
 //! - query budgets (`.query_budget(n)`);
 //! - "Executed from" in reports, which lists the `tracing` spans a repeated
-//!   query ran under -- here, the `#[tracing::instrument]`-ed `load_user`.
+//!   query ran under -- here, the `#[tracing::instrument]`-ed `load_user`;
+//! - repetition allowances (`.allow_repetition(pattern, n)`) for a
+//!   statement that is meant to repeat;
+//! - `require_observation`, which turns a scope the layer never saw into a
+//!   violation instead of a vacuously clean report.
 
 use queryhound::QueryHound;
 use sqlx::Row;
@@ -32,7 +36,12 @@ async fn load_user(pool: &SqlitePool, id: i64) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (queryhound, layer) = QueryHound::builder().repetition_threshold(3).build()?;
+    let (queryhound, layer) = QueryHound::builder()
+        .repetition_threshold(3)
+        // If the layer below were missing or filtered out, every report
+        // would be empty; with this, they fail instead.
+        .require_observation(true)
+        .build()?;
 
     // QueryHound never installs a tracing subscriber itself: this
     // application owns composing and installing it. `QueryHoundLayer` is
@@ -82,9 +91,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     println!("--- clean scope ---\n{}\n", scoped.report);
     println!("scope output (user count): {}\n", scoped.output);
-    // `observed` guards against a vacuously clean report: it is `false` if
-    // the layer never saw the scope (not installed, or filtered out).
-    assert!(scoped.report.observed, "{}", scoped.report);
     scoped.report.assert_clean();
 
     // A scope with an N+1 pattern: one query to list users, then one
@@ -115,8 +121,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match scoped.report.into_result() {
         Ok(_) => unreachable!("this scope is expected to trip the repeated-SELECT heuristic"),
-        Err(violation) => println!("into_result() returned an error, as expected:\n{violation}"),
+        Err(violation) => println!("into_result() returned an error, as expected:\n{violation}\n"),
     }
+
+    // The same per-user lookup, when it is intended (say, each user is
+    // rendered by a component that loads its own data): an allowance lets
+    // it repeat up to 10 times in this scope, and it is still reported if
+    // it ever runs more often.
+    let scoped = queryhound
+        .scope("render user cards")
+        .allow_repetition("FROM users WHERE id = ?", 10)
+        .run(async {
+            for id in 1..=4 {
+                load_user(&pool, id).await;
+            }
+        })
+        .await;
+    println!("--- scope with an allowance ---\n{}\n", scoped.report);
+    scoped.report.assert_clean();
 
     Ok(())
 }

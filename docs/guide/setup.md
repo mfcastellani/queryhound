@@ -4,7 +4,7 @@ Installing QueryHound and wiring its layer into your `tracing` subscriber.
 
 ```toml
 [dependencies]
-queryhound = "0.4"
+queryhound = "0.5"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
@@ -17,7 +17,12 @@ Optional crate features:
 
 | Feature | What it adds |
 |---|---|
-| `regex` | [`QueryHoundBuilder::ignore_statement_regex`](crate::QueryHoundBuilder), see [Regex-based ignore patterns](crate::guide::detection#regex-based-ignore-patterns). Off by default, so applications that don't need it don't pay for the `regex` crate. |
+| `regex` | [`QueryHoundBuilder::ignore_statement_regex`](crate::QueryHoundBuilder::ignore_statement_regex) and its per-scope counterpart; see [Regex-based ignore patterns](crate::guide::detection#regex-based-ignore-patterns). |
+| `serde` | `Serialize` and `Deserialize` for reports, to export them as JSON or any other format; see [Exporting reports](crate::guide::detection#exporting-reports). |
+| `tower` | [`queryhound::tower`](crate::tower): Tower/axum middleware that runs every request in its own scope; see [Per-request scopes](crate::guide::scopes#per-request-scopes-tower-and-axum). |
+
+All features are off by default, so you only compile the dependencies you
+use.
 
 # Tracing subscriber setup
 
@@ -130,13 +135,25 @@ tracing_subscriber::registry()
 When QueryHound's layer never sees a scope -- the layer isn't installed in
 the active subscriber, or a filter disabled the scope span -- the report is
 empty and clean, and [`QueryReport::observed`](crate::QueryReport::observed)
-is `false`. The report's `Display` then starts with a warning. In tests,
-check it so they can't pass vacuously:
+is `false`. The report's `Display` then starts with a warning.
 
-```rust,ignore
-assert!(scoped.report.observed, "{}", scoped.report);
-scoped.report.assert_clean();
+In tests, turn on
+[`require_observation`](crate::QueryHoundConfig::require_observation) so
+they can't pass vacuously: an unobserved scope then gets a
+[`QueryViolation::NotObserved`](crate::QueryViolation::NotObserved), and
+`assert_clean()` fails.
+
+```rust
+use queryhound::QueryHound;
+
+let (queryhound, layer) = QueryHound::builder()
+    .require_observation(true)
+    .build()
+    .expect("valid configuration");
 ```
+
+Without it, check the field yourself:
+`assert!(scoped.report.observed, "{}", scoped.report)`.
 
 `observed` cannot tell that SQLx emitted no events at all (see
 [Keep SQLx statement logging on](#keep-sqlx-statement-logging-on)): a

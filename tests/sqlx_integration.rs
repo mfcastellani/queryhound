@@ -30,7 +30,7 @@
 
 use std::sync::OnceLock;
 
-use queryhound::{QueryHound, ViolationKind};
+use queryhound::{QueryHound, QueryViolation, ViolationKind};
 use sqlx::Row;
 use sqlx::sqlite::SqlitePoolOptions;
 use tracing_subscriber::prelude::*;
@@ -118,14 +118,21 @@ async fn detects_a_repeated_child_select_against_real_sqlite() {
         "5 repeated child SELECTs above a threshold of 3 must be flagged"
     );
 
-    let violation = report
+    let Some(QueryViolation::RepeatedSelect {
+        statement,
+        executions,
+        threshold,
+        ..
+    }) = report
         .violations
         .iter()
-        .find(|violation| violation.kind == ViolationKind::RepeatedSelect)
-        .expect("a repeated-select violation was expected");
-    assert_eq!(violation.executions, 5);
-    assert_eq!(violation.threshold, 3);
-    assert!(violation.statement.contains("WHERE id = ?"));
+        .find(|violation| violation.kind() == ViolationKind::RepeatedSelect)
+    else {
+        panic!("a repeated-select violation was expected: {report}");
+    };
+    assert_eq!(*executions, 5);
+    assert_eq!(*threshold, 3);
+    assert!(statement.contains("WHERE id = ?"));
 
     // Real, driver-reported row counts, tracked as two independent fields
     // (never summed). Note the values are *not* symmetric: this

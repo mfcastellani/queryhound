@@ -64,6 +64,31 @@ jobs:
       - run: cargo test --all-features --test sqlx_integration
       - run: cargo run --example basic
 
+  # A real PostgreSQL server, for `tests/postgres_integration.rs` (every
+  # other job runs it too, but without DATABASE_URL it skips itself).
+  test-postgres:
+    name: test (PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-features --test postgres_integration
+
   docs:
     name: docs
     runs-on: ubuntu-latest
@@ -74,6 +99,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps --all-features
+
+  # What docs.rs runs (see `[package.metadata.docs.rs]`): nightly, with
+  # `--cfg docsrs` turning on the feature badges.
+  docs-rs:
+    name: docs (docs.rs)
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: --cfg docsrs -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps --all-features
+
+  # Fails when the public API changes incompatibly without the version
+  # in Cargo.toml saying so, compared with the latest release on crates.io.
+  semver:
+    name: semver-checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          feature-group: all-features
+
+  # Licenses, security advisories and dependency sources; see deny.toml.
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
 
   # Only the library itself is held to the MSRV: the SQLx 0.9
   # dev-dependency needs a much newer compiler, so tests and examples are

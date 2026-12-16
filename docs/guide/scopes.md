@@ -53,8 +53,10 @@ implementation, which cannot itself panic.
 See `examples/basic.rs` for a full, runnable example (including a scope
 that trips the heuristic) against an in-memory SQLite database.
 
-To raise the repetition threshold for one scope only, see
-[Per-scope threshold overrides](crate::guide::detection#per-scope-threshold-overrides).
+A scope can also change some of the handle's configuration for itself
+only: its repetition threshold, repetition allowances, ignore patterns and
+query budget. See
+[Per-scope overrides](crate::guide::detection#per-scope-overrides).
 
 # `ScopedOutput<T>`
 
@@ -90,8 +92,12 @@ fn test_queryhound() -> QueryHound {
     static INSTANCE: OnceLock<QueryHound> = OnceLock::new();
     INSTANCE
         .get_or_init(|| {
-            let (queryhound, layer) =
-                QueryHound::builder().build().expect("default configuration is valid");
+            let (queryhound, layer) = QueryHound::builder()
+                // Fails tests whose scope the layer never saw, instead of
+                // letting them pass vacuously (see the setup guide).
+                .require_observation(true)
+                .build()
+                .expect("valid configuration");
             tracing_subscriber::registry().with(layer).init();
             queryhound
         })
@@ -107,12 +113,13 @@ async fn listing_users_does_not_cause_n_plus_one_queries() {
         })
         .await;
 
-    // Guards against a vacuously clean report if the layer never saw the
-    // scope (see the setup guide).
-    assert!(scoped.report.observed, "{}", scoped.report);
     scoped.report.assert_clean();
 }
 ```
+
+To adopt QueryHound in a test suite that already has probable N+1
+queries, fail only on new ones with a
+[baseline](crate::guide::detection#baselines).
 
 `QueryHound` is cheap to `Clone` (an `Arc` handle plus a small config
 struct), and every `.scope(...)` call gets its own isolated aggregator, so
@@ -120,6 +127,39 @@ sharing one instance across all tests is both necessary and safe: scopes
 never mix data, whether they run sequentially or concurrently. See
 `tests/sqlx_integration.rs` and `tests/concurrent_scopes.rs` for complete
 examples, including concurrent scopes on a multi-threaded Tokio runtime.
+
+# Per-request scopes (Tower and axum)
+
+With the `tower` feature, [`ScopeLayer`](crate::tower::ScopeLayer) runs
+every request of a Tower-based server (axum, tonic, ...) in its own scope,
+named by a function of the request:
+
+```rust
+# #[cfg(feature = "tower")] {
+use queryhound::QueryHound;
+use queryhound::tower::ScopeLayer;
+
+let (queryhound, layer) = QueryHound::builder().build().expect("valid configuration");
+// ...install `layer` in the global subscriber...
+
+let per_request = ScopeLayer::new(queryhound, |request: &http::Request<()>| {
+    format!("{} {}", request.method(), request.uri().path())
+});
+// let app = axum::Router::new().route("/users", get(list_users)).layer(per_request);
+# let _ = (layer, per_request);
+# }
+```
+
+By default, unclean reports are logged as `WARN` events at target
+`queryhound::report` (see
+[`QueryReport::warn_if_not_clean`](crate::QueryReport::warn_if_not_clean)),
+and the response is never changed. Pass your own callback with
+[`ScopeLayer::on_report`](crate::tower::ScopeLayer::on_report), for
+example to collect reports in an end-to-end test or to export them.
+
+This is meant for development and staging environments, and for
+end-to-end tests: every request pays for one scope and keeps its SQL text
+in memory until it completes.
 
 # Nested scopes
 

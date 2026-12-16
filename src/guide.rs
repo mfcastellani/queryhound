@@ -7,12 +7,14 @@
 //! - [`setup`]: installation, wiring the layer into your `tracing`
 //!   subscriber, composing it with filters, and running several instances.
 //! - [`scopes`]: running code inside a scope, in applications and in tests;
-//!   nested scopes and spawned tasks.
+//!   per-request scopes with Tower and axum; nested scopes and spawned
+//!   tasks.
 //! - [`detection`]: how detection works, the configuration reference,
-//!   query budgets, statement canonicalization, reports, false positives
-//!   and known limitations.
-//! - [`compatibility`]: supported SQLx and Rust versions, and exactly what
-//!   QueryHound reads from SQLx's query events.
+//!   repetition allowances, query budgets, statement canonicalization,
+//!   reports, exporting reports, baselines, false positives and known
+//!   limitations.
+//! - [`compatibility`]: supported SQLx and Rust versions, exactly what
+//!   QueryHound reads from SQLx's query events, and SeaORM.
 //! - [`privacy`]: what QueryHound captures, and its safety guarantees.
 
 #[doc = include_str!("../docs/guide/setup.md")]

@@ -14,6 +14,14 @@ safety.
 - Applications should use bound parameters rather than interpolating
   sensitive values into SQL.
 - Reports should be treated as potentially sensitive diagnostic artifacts.
+  That includes everything derived from them: JSON exported with the
+  `serde` feature, [baseline](crate::guide::detection#baselines) files
+  (which store each known statement's grouping key), and the log events
+  [`QueryReport::warn_if_not_clean`](crate::QueryReport::warn_if_not_clean)
+  and the Tower middleware emit. With
+  [`normalize_literals`](crate::QueryHoundConfig::normalize_literals) on,
+  grouping keys (and therefore baselines) have their literals replaced by
+  `?`; report text does not.
 
 ```rust,ignore
 // The bind value is not part of the statement text QueryHound captures.

@@ -562,6 +562,40 @@ async fn a_scope_without_its_layer_installed_is_not_observed() {
 }
 
 #[tokio::test]
+async fn require_observation_turns_an_unobserved_scope_into_a_violation() {
+    let (queryhound, layer) = QueryHound::builder()
+        .require_observation(true)
+        .build()
+        .expect("valid configuration");
+
+    // Without the layer: not observed, so not clean.
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry());
+    let scoped = queryhound
+        .scope("scope")
+        .run(async { emit_query("SELECT 1") })
+        .await;
+    drop(guard);
+    assert!(
+        matches!(
+            scoped.report.violations.as_slice(),
+            [queryhound::QueryViolation::NotObserved { .. }]
+        ),
+        "{}",
+        scoped.report
+    );
+    assert!(scoped.report.into_result().is_err());
+
+    // With the layer: observed and clean.
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    let scoped = queryhound
+        .scope("scope")
+        .run(async { emit_query("SELECT 1") })
+        .await;
+    drop(guard);
+    scoped.report.assert_clean();
+}
+
+#[tokio::test]
 async fn a_filter_that_disables_the_scope_span_is_detected() {
     use tracing_subscriber::filter::Targets;
 

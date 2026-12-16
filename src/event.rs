@@ -61,14 +61,11 @@ pub(crate) const SQLX_QUERY_TARGET: &str = "sqlx::query";
 /// `QueryEvent` values are what the crate's internal detector groups and
 /// analyzes. They deliberately never contain bound parameter values or any
 /// other data SQLx does not already expose through its own query-logging
-/// tracing event — see the crate-level documentation for QueryHound's
-/// privacy stance.
+/// tracing event — see [`guide::privacy`](crate::guide::privacy).
 ///
-/// Only QueryHound constructs these; the struct is `#[non_exhaustive]` so
-/// new fields can be added without a breaking change.
+/// Internal since 0.5.0: no public API ever accepted or returned one.
 #[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct QueryEvent {
+pub(crate) struct QueryEvent {
     /// The full SQL text of the statement, as recorded by SQLx.
     pub statement: String,
     /// A short human-readable summary of the statement, if SQLx recorded

@@ -70,7 +70,20 @@
 //! QueryHound only sees the queries SQLx logs: keep SQLx's statement logging
 //! on, and don't let a global filter drop SQLx's `sqlx::query` events or
 //! QueryHound's `queryhound::scope` span. [`QueryReport::observed`] tells
-//! you whether the layer saw a scope at all.
+//! you whether the layer saw a scope at all; in tests, turn on
+//! [`require_observation`](QueryHoundBuilder::require_observation) so an
+//! unobserved scope fails instead of passing vacuously.
+//!
+//! # Crate features
+//!
+//! All off by default:
+//!
+//! - `regex`: regex ignore patterns
+//!   ([`QueryHoundBuilder::ignore_statement_regex`]).
+//! - `serde`: `Serialize`/`Deserialize` for [`QueryReport`] and the types
+//!   in it.
+//! - `tower`: [`tower::ScopeLayer`], middleware that runs every request of
+//!   a Tower-based server (axum, tonic, ...) in its own scope.
 //!
 //! # Guide
 //!
@@ -79,10 +92,11 @@
 //! - [`guide::setup`]: installation, subscriber setup, filters, multiple
 //!   instances.
 //! - [`guide::scopes`]: application and test usage, [`ScopedOutput`],
-//!   nested scopes, spawned tasks.
-//! - [`guide::detection`]: configuration, query budgets, canonicalization,
-//!   reports, false positives, known limitations.
-//! - [`guide::compatibility`]: supported SQLx and Rust versions.
+//!   per-request scopes, nested scopes, spawned tasks.
+//! - [`guide::detection`]: configuration, repetition allowances, query
+//!   budgets, canonicalization, reports, exporting reports, baselines,
+//!   false positives, known limitations.
+//! - [`guide::compatibility`]: supported SQLx and Rust versions, SeaORM.
 //! - [`guide::privacy`]: what QueryHound captures, safety guarantees.
 //!
 //! # What QueryHound does *not* do
@@ -94,6 +108,7 @@
 //! values, but it does capture the SQL text, so treat reports as
 //! potentially sensitive (see [`guide::privacy`]).
 
+mod baseline;
 mod config;
 mod detector;
 mod event;
@@ -102,12 +117,15 @@ pub mod guide;
 mod layer;
 mod report;
 mod scope;
+#[cfg(feature = "tower")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tower")))]
+pub mod tower;
 
+pub use baseline::{Baseline, BaselineError};
 #[cfg(feature = "regex")]
 #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
 pub use config::IgnoredRegexPattern;
-pub use config::{ConfigError, QueryHoundBuilder, QueryHoundConfig};
-pub use event::QueryEvent;
+pub use config::{ConfigError, QueryHoundBuilder, QueryHoundConfig, RepetitionAllowance};
 pub use layer::QueryHoundLayer;
 pub use report::{QueryGroup, QueryReport, QueryViolation, QueryViolationError, ViolationKind};
 pub use scope::{QueryHound, ScopeBuilder, ScopedOutput};
