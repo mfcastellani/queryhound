@@ -27,10 +27,7 @@ fn shared_queryhound() -> QueryHound {
     static INSTANCE: OnceLock<QueryHound> = OnceLock::new();
     INSTANCE
         .get_or_init(|| {
-            let (queryhound, layer) = QueryHound::builder()
-                .require_observation(true)
-                .build()
-                .expect("valid configuration");
+            let (queryhound, layer) = QueryHound::builder().build().expect("valid configuration");
             tracing_subscriber::registry().with(layer).init();
             queryhound
         })

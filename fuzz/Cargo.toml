@@ -1,0 +1,36 @@
+# Fuzz targets for QueryHound's text processing: SQL canonicalization and
+# grouping, and baseline files. Needs nightly and cargo-fuzz:
+#
+#     cargo install cargo-fuzz
+#     cargo +nightly fuzz run canonicalize
+#
+# A separate workspace, so it never affects the published crate.
+[package]
+name = "queryhound-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+queryhound = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "canonicalize"
+path = "fuzz_targets/canonicalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "baseline"
+path = "fuzz_targets/baseline.rs"
+test = false
+doc = false
+bench = false

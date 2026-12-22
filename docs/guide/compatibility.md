@@ -3,11 +3,13 @@ query events.
 
 # Compatibility policy
 
-QueryHound 0.5.x is tested against SQLx 0.8.x and 0.9.x.
+QueryHound 1.0 is tested against SQLx 0.8.x and 0.9.x, with SQLite,
+PostgreSQL and MySQL.
 
 | QueryHound  | Tested SQLx  | Status      |
 |-------------|--------------|-------------|
-| 0.5.x       | 0.8.6, 0.9.1 | Supported   |
+| 1.0.0-rc.1  | 0.8.6, 0.9.1 | Release candidate |
+| 0.5.x       | 0.8.6, 0.9.1 | Supported until 1.0.0 |
 | 0.4.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.3.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.1.x–0.2.x | 0.8.6        | Superseded  |
@@ -17,19 +19,10 @@ types. Changes to SQLx's tracing targets or field names may require a
 QueryHound compatibility update; QueryHound does not claim support for SQLx
 versions that were not tested.
 
-Before `1.0`, a minor release (`0.x` → `0.y`) may contain breaking changes,
-always listed in the changelog. Report, configuration and error types
-are `#[non_exhaustive]`, so new fields, violation kinds and configuration
-errors can be added without breaking your code.
-
-The `Display` text of reports is meant for people and may change in any
-release, including patch releases: match on the report's fields (or its
-`serde` form) instead. [Grouping keys](crate::fingerprint::grouping_key),
-and therefore [baseline](crate::guide::detection#baselines) files, may
-change in minor releases when grouping improves.
-
-The minimum supported Rust version (MSRV) is **1.85**. It applies to the
-library itself; the test suite uses SQLx 0.9, which needs a newer compiler.
+What each release may and may not change -- the API, defaults, the
+serialized report, baseline files, grouping keys, the MSRV (**1.85**) and
+the supported SQLx versions -- is set out in
+[Stability](crate::guide::stability).
 
 # Supported SQLx version
 
@@ -72,16 +65,20 @@ field.
 `tests/sqlx_integration.rs` exercises this real code path end to end with
 SQLite, which needs no external services. `QueryLogger` is shared
 `sqlx-core` code, used identically by the SQLite, PostgreSQL and MySQL
-drivers, and `tests/postgres_integration.rs` runs the same checks against
-a real PostgreSQL server (CI runs it against PostgreSQL 17); it only runs
-when `DATABASE_URL` is set:
+drivers, and two more test files run the same checks against real
+servers, each only when its URL is set:
+
+- `tests/postgres_integration.rs`, against PostgreSQL (CI uses
+  PostgreSQL 17), with `DATABASE_URL`;
+- `tests/mysql_integration.rs`, against MySQL (CI uses MySQL 8.4), with
+  `MYSQL_DATABASE_URL`.
 
 ```text
 DATABASE_URL=postgres://postgres:postgres@localhost/postgres \
     cargo test --all-features --test postgres_integration
+MYSQL_DATABASE_URL=mysql://root:root@localhost/queryhound \
+    cargo test --all-features --test mysql_integration
 ```
-
-MySQL is not tested yet.
 
 # SeaORM
 

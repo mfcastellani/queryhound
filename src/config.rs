@@ -171,15 +171,18 @@ pub struct QueryHoundConfig {
     /// an endpoint: "listing users takes at most 3 queries". It is usually
     /// set per scope, with [`ScopeBuilder::query_budget`](crate::ScopeBuilder::query_budget).
     pub query_budget: Option<usize>,
-    /// When `true`, a scope that no layer of its
+    /// When `true` (the default), a scope that no layer of its
     /// [`QueryHound`](crate::QueryHound) instance saw gets a
     /// [`QueryViolation::NotObserved`](crate::QueryViolation::NotObserved),
-    /// so its report is not clean. `false` by default.
+    /// so its report is not clean.
     ///
     /// An unobserved scope's report is empty because nothing *could* be
     /// recorded (see [`QueryReport::observed`](crate::QueryReport::observed)),
-    /// so in tests, turning this on keeps a misconfigured subscriber from
-    /// making every test pass vacuously.
+    /// so this keeps a misconfigured subscriber from making every test pass
+    /// vacuously. Turn it off only where the layer may be absent on
+    /// purpose, for example when it is installed only in some
+    /// environments; [`QueryReport::observed`](crate::QueryReport::observed)
+    /// still tells you whether a scope was seen.
     pub require_observation: bool,
 }
 
@@ -235,7 +238,7 @@ impl Default for QueryHoundConfig {
             ignored_regex_patterns: Vec::new(),
             analysis_limit: 10_000,
             query_budget: None,
-            require_observation: false,
+            require_observation: true,
         }
     }
 }
@@ -286,7 +289,6 @@ pub enum ConfigError {
 ///     .select_only(true)
 ///     .ignore_statement("SELECT pg_advisory_lock")
 ///     .allow_repetition("SELECT * FROM feature_flags", 20)
-///     .require_observation(true)
 ///     .analysis_limit(10_000)
 ///     .build()
 ///     .expect("this configuration is valid");
@@ -392,12 +394,6 @@ impl QueryHoundBuilder {
         self
     }
 
-    /// Sets [`QueryHoundConfig::analysis_limit`], under its old name.
-    #[deprecated(since = "0.5.0", note = "renamed to `analysis_limit`")]
-    pub fn maximum_queries_per_scope(self, maximum: usize) -> Self {
-        self.analysis_limit(maximum)
-    }
-
     /// Validates the configuration and builds a [`QueryHound`] handle
     /// together with the [`QueryHoundLayer`] that must be installed in a
     /// `tracing_subscriber::Registry` for that handle to observe any
@@ -469,7 +465,7 @@ mod tests {
         assert!(config.repetition_allowances.is_empty());
         assert_eq!(config.analysis_limit, 10_000);
         assert_eq!(config.query_budget, None);
-        assert!(!config.require_observation);
+        assert!(config.require_observation);
     }
 
     #[test]
@@ -482,16 +478,6 @@ mod tests {
     fn builder_rejects_zero_analysis_limit() {
         let result = QueryHound::builder().analysis_limit(0).build();
         assert_eq!(result.unwrap_err(), ConfigError::ZeroAnalysisLimit);
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn deprecated_maximum_queries_per_scope_sets_the_analysis_limit() {
-        let (queryhound, _layer) = QueryHound::builder()
-            .maximum_queries_per_scope(42)
-            .build()
-            .unwrap();
-        assert_eq!(queryhound.config().analysis_limit, 42);
     }
 
     #[test]
@@ -529,7 +515,7 @@ mod tests {
             .normalize_literals(true)
             .ignore_statement("SELECT pg_advisory_lock")
             .allow_repetition("SELECT * FROM flags", 10)
-            .require_observation(true)
+            .require_observation(false)
             .analysis_limit(100)
             .build();
         assert!(result.is_ok());

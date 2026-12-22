@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! cargo run --example basic
+//! cargo run --example basic --features json   # also prints a report as JSON
 //! ```
 //!
 //! Demonstrates a clean scope and a scope that trips the repeated-SELECT
@@ -15,8 +16,8 @@
 //!   query ran under -- here, the `#[tracing::instrument]`-ed `load_user`;
 //! - repetition allowances (`.allow_repetition(pattern, n)`) for a
 //!   statement that is meant to repeat;
-//! - `require_observation`, which turns a scope the layer never saw into a
-//!   violation instead of a vacuously clean report.
+//! - with the `json` feature, a report exported as JSON
+//!   (`QueryReport::to_json_pretty`).
 
 use queryhound::QueryHound;
 use sqlx::Row;
@@ -38,9 +39,9 @@ async fn load_user(pool: &SqlitePool, id: i64) {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (queryhound, layer) = QueryHound::builder()
         .repetition_threshold(3)
-        // If the layer below were missing or filtered out, every report
-        // would be empty; with this, they fail instead.
-        .require_observation(true)
+        // If the layer below were missing or filtered out, no query could
+        // be recorded; every scope would then report a `NotObserved`
+        // violation instead of a vacuously clean report.
         .build()?;
 
     // QueryHound never installs a tracing subscriber itself: this
@@ -118,6 +119,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     println!("--- scope with an N+1 pattern ---\n{}\n", scoped.report);
     println!("scope output (user count): {}\n", scoped.output);
+    #[cfg(feature = "json")]
+    println!(
+        "--- the same report as JSON ---\n{}\n",
+        scoped.report.to_json_pretty()
+    );
 
     match scoped.report.into_result() {
         Ok(_) => unreachable!("this scope is expected to trip the repeated-SELECT heuristic"),

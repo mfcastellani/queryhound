@@ -89,6 +89,51 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features --test postgres_integration
 
+  # A real MySQL server, for `tests/mysql_integration.rs` (skipped
+  # elsewhere, without MYSQL_DATABASE_URL).
+  test-mysql:
+    name: test (MySQL)
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: queryhound
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MYSQL_DATABASE_URL: mysql://root:root@127.0.0.1:3306/queryhound
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-features --test mysql_integration
+
+  # A short fuzzing run of every target in fuzz/, as a smoke test; fuzz
+  # longer locally (see fuzz/Cargo.toml).
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [canonicalize, baseline]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=60
+        working-directory: fuzz
+
   docs:
     name: docs
     runs-on: ubuntu-latest

@@ -496,6 +496,7 @@ mod tests {
             ..QueryHoundConfig::default()
         };
         let mut aggregator = Aggregator::new();
+        aggregator.mark_observed();
         let paths: [&[&'static str]; 4] = [
             &["handler", "load_orders"],
             &[],
@@ -517,6 +518,7 @@ mod tests {
         assert_eq!(repeated(&report.violations[0]).2, report.groups[0].origins);
 
         let mut aggregator = Aggregator::new();
+        aggregator.mark_observed();
         let names = ["a", "b", "c", "d", "e", "f", "g"];
         for name in &names {
             aggregator.record(&config, event("SELECT 1"), &[*name]);
@@ -850,14 +852,14 @@ mod tests {
 
     #[test]
     fn unobserved_scopes_are_violations_only_when_observation_is_required() {
-        let lenient = QueryHoundConfig::default();
+        let lenient = QueryHoundConfig {
+            require_observation: false,
+            ..QueryHoundConfig::default()
+        };
         let report = Aggregator::new().into_report("scope".to_owned(), &lenient);
         assert!(report.is_clean() && !report.observed);
 
-        let strict = QueryHoundConfig {
-            require_observation: true,
-            ..QueryHoundConfig::default()
-        };
+        let strict = QueryHoundConfig::default();
         let report = Aggregator::new().into_report("scope".to_owned(), &strict);
         assert_eq!(report.violations, vec![QueryViolation::NotObserved {}]);
 

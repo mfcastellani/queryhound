@@ -43,15 +43,15 @@ reported.
 
 ```toml
 [dependencies]
-queryhound = "0.5"
+queryhound = "1.0.0-rc.1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
 
 QueryHound doesn't depend on SQLx; your application keeps its own `sqlx`
-dependency. Optional features: `regex` (regex ignore patterns), `serde`
-(export reports as JSON) and `tower` (a scope per request in axum and other
-Tower servers).
+dependency. Optional features: `regex` (regex ignore patterns), `json`
+(`report.to_json()`), `serde` (`Serialize`/`Deserialize` for reports) and
+`tower` (a scope per request in axum and other Tower servers).
 
 ## Quick start
 
@@ -128,8 +128,9 @@ SQLite database: `cargo run --example basic`.
   [Setup guide][setup]
 - **In tests, share one `QueryHound`** across the process (for example,
   behind a `OnceLock`), since the global subscriber can only be installed
-  once, and build it with `.require_observation(true)` so a scope the layer
-  never saw fails instead of passing vacuously. [Test usage][tests]
+  once. A scope the layer never saw is reported as `NotObserved`, so a
+  misconfigured subscriber fails your tests instead of letting them pass
+  vacuously. [Test usage][tests]
 - **Adopting it in an existing codebase?** A [baseline][baselines] makes
   tests fail only on *new* probable N+1 queries.
 - **`tokio::spawn` doesn't inherit the scope.** Instrument spawned futures
@@ -150,29 +151,31 @@ The [guide on docs.rs][guide] covers everything else:
   axum/Tower, nested scopes, spawned tasks.
 - [Detection][detection]: configuration reference, repetition allowances,
   query budgets, canonicalization, reports, JSON export, baselines, false
-  positives, known limitations.
+  positives, known limitations, performance.
 - [Compatibility][compat]: supported SQLx and Rust versions, SeaORM.
+- [Stability][stability]: SemVer, deprecations, MSRV and SQLx support
+  policies.
 - [Privacy and safety][privacy].
 
 ## Compatibility
 
 | QueryHound  | Tested SQLx  | Status      |
 |-------------|--------------|-------------|
-| 0.5.x       | 0.8.6, 0.9.1 | Supported   |
+| 1.0.0-rc.1  | 0.8.6, 0.9.1 | Release candidate |
+| 0.5.x       | 0.8.6, 0.9.1 | Supported until 1.0.0 |
 | 0.4.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.3.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.1.x–0.2.x | 0.8.6        | Superseded  |
 
-MSRV: Rust **1.85**. Before `1.0`, minor releases may contain breaking
-changes, always listed in the [changelog](CHANGELOG.md).
+Tested with SQLite, PostgreSQL and MySQL. MSRV: Rust **1.85**. From 1.0,
+QueryHound follows SemVer; what that covers, and the MSRV and SQLx
+policies, are in [Stability][stability]. Changes are listed in the
+[changelog](CHANGELOG.md).
 
 ## Roadmap
 
-0.5 is meant to be the last release with breaking API changes before 1.0.
-Toward 1.0: a release candidate to freeze the API, deciding whether
-`require_observation` becomes the default, written stability policies
-(SemVer, MSRV, supported SQLx versions), fuzzing of the SQL normalization,
-benchmarks of the per-query cost, and MySQL integration tests.
+1.0.0-rc.1 freezes the API: 1.0.0 will follow with no breaking changes,
+only fixes from feedback on the release candidate.
 
 Not planned: eager-loading recommendations, `EXPLAIN` inspection, database
 proxies or wire-protocol interception, procedural macros, automatic
@@ -193,4 +196,5 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [detection]: https://docs.rs/queryhound/latest/queryhound/guide/detection/index.html
 [false-positives]: https://docs.rs/queryhound/latest/queryhound/guide/detection/index.html#false-positive-guidance
 [compat]: https://docs.rs/queryhound/latest/queryhound/guide/compatibility/index.html
+[stability]: https://docs.rs/queryhound/latest/queryhound/guide/stability/index.html
 [privacy]: https://docs.rs/queryhound/latest/queryhound/guide/privacy/index.html

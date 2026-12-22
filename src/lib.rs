@@ -69,10 +69,10 @@
 //!
 //! QueryHound only sees the queries SQLx logs: keep SQLx's statement logging
 //! on, and don't let a global filter drop SQLx's `sqlx::query` events or
-//! QueryHound's `queryhound::scope` span. [`QueryReport::observed`] tells
-//! you whether the layer saw a scope at all; in tests, turn on
-//! [`require_observation`](QueryHoundBuilder::require_observation) so an
-//! unobserved scope fails instead of passing vacuously.
+//! QueryHound's `queryhound::scope` span. A scope the layer never saw gets a
+//! [`QueryViolation::NotObserved`], so a misconfigured subscriber fails
+//! your tests instead of letting them pass vacuously (see
+//! [`require_observation`](QueryHoundBuilder::require_observation)).
 //!
 //! # Crate features
 //!
@@ -82,6 +82,8 @@
 //!   ([`QueryHoundBuilder::ignore_statement_regex`]).
 //! - `serde`: `Serialize`/`Deserialize` for [`QueryReport`] and the types
 //!   in it.
+//! - `json`: [`QueryReport::to_json`] and [`QueryReport::to_json_pretty`].
+//!   Turns on `serde`.
 //! - `tower`: [`tower::ScopeLayer`], middleware that runs every request of
 //!   a Tower-based server (axum, tonic, ...) in its own scope.
 //!
@@ -95,8 +97,10 @@
 //!   per-request scopes, nested scopes, spawned tasks.
 //! - [`guide::detection`]: configuration, repetition allowances, query
 //!   budgets, canonicalization, reports, exporting reports, baselines,
-//!   false positives, known limitations.
+//!   false positives, known limitations, performance.
 //! - [`guide::compatibility`]: supported SQLx and Rust versions, SeaORM.
+//! - [`guide::stability`]: SemVer, deprecations, MSRV and SQLx support
+//!   policies.
 //! - [`guide::privacy`]: what QueryHound captures, safety guarantees.
 //!
 //! # What QueryHound does *not* do

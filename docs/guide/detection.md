@@ -28,8 +28,8 @@ certainty, which is why QueryHound reports *probable* N+1 queries. See
 | `ignored_patterns` | `[]` | Substrings matched against each statement's canonical form. A match excludes the statement from grouping and violations (it still counts in `total_queries`). |
 | `ignored_regex_patterns` | `[]` | Regexes matched the same way, in addition to `ignored_patterns`. Requires the `regex` feature. |
 | `query_budget` | none | The most queries a scope may run, counting every query (any statement type, ignored ones included). Running more adds a [`QueryBudgetExceeded`](crate::QueryViolation::QueryBudgetExceeded) violation. Usually set per scope; see [Query budgets](#query-budgets). |
-| `require_observation` | `false` | When `true`, a scope no layer of its instance saw gets a [`NotObserved`](crate::QueryViolation::NotObserved) violation. Recommended in tests; see [Checking that QueryHound is observing](crate::guide::setup#checking-that-queryhound-is-observing). |
-| `analysis_limit` | `10,000` | Caps how many queries one scope analyzes. Past it, queries are only counted, the report is marked `truncated`, and one [`AnalysisLimitReached`](crate::QueryViolation::AnalysisLimitReached) violation is added. Queries are grouped as they arrive, so memory grows with the number of *distinct* statements, not with this limit. Must be at least `1`. Called `maximum_queries_per_scope` before 0.5.0. |
+| `require_observation` | `true` | When `true`, a scope no layer of its instance saw gets a [`NotObserved`](crate::QueryViolation::NotObserved) violation, so a misconfigured subscriber can't make tests pass vacuously. Turn it off only where the layer may be absent on purpose; see [Checking that QueryHound is observing](crate::guide::setup#checking-that-queryhound-is-observing). |
+| `analysis_limit` | `10,000` | Caps how many queries one scope analyzes. Past it, queries are only counted, the report is marked `truncated`, and one [`AnalysisLimitReached`](crate::QueryViolation::AnalysisLimitReached) violation is added. Queries are grouped as they arrive, so memory grows with the number of *distinct* statements, not with this limit. Must be at least `1`. |
 
 ```rust
 use queryhound::QueryHound;
@@ -58,7 +58,7 @@ substring matching:
 
 ```toml
 [dependencies]
-queryhound = { version = "0.5", features = ["regex"] }
+queryhound = { version = "1.0.0-rc.1", features = ["regex"] }
 ```
 
 ```rust,ignore
@@ -150,15 +150,16 @@ scoped.report.assert_clean(); // fails if listing users ever takes 4+ queries
 Every statement is first reduced to a canonical form
 ([`fingerprint::canonicalize`](crate::fingerprint::canonicalize)) that:
 
-- Trims leading/trailing whitespace and a trailing semicolon.
+- Trims leading/trailing ASCII whitespace and trailing semicolons.
 - Removes `--` line comments and `/* ... */` block comments outside quotes,
   so statements that differ only in comments (for example, per-request
   [sqlcommenter](https://google.github.io/sqlcommenter/) tags) share one
   group. Block comments are not nested.
 - Collapses runs of ASCII whitespace outside quotes into a single space.
 - Preserves quoted regions verbatim: string literals (`'...'`, PostgreSQL
-  `E'...'` escape strings and `$$...$$` / `$tag$...$tag$` dollar quotes)
-  and double-quoted identifiers.
+  `E'...'` escape strings and `$$...$$` / `$tag$...$tag$` dollar quotes),
+  double-quoted identifiers and backtick-quoted identifiers (MySQL,
+  SQLite).
 
 Statements are then grouped by a key derived from the canonical form
 ([`fingerprint::grouping_key`](crate::fingerprint::grouping_key), also in
@@ -249,12 +250,25 @@ fn summarize(report: &QueryReport) {
 
 ## Exporting reports
 
-With the `serde` feature, `QueryReport` and the types in it implement
-`Serialize` and `Deserialize`, so CI can archive reports as JSON (with
-`serde_json`, in your own dependencies) or feed them to other tools:
+With the `json` feature, a report turns itself into JSON, to archive in CI
+or feed to other tools:
 
 ```rust,ignore
-let json = serde_json::to_string_pretty(&scoped.report)?;
+std::fs::write("target/queryhound/list-users.json", scoped.report.to_json_pretty())?;
+tracing::info!(report = %scoped.report.to_json(), "queryhound report");
+```
+
+[`to_json`](crate::QueryReport::to_json) gives one compact line, for
+logs; [`to_json_pretty`](crate::QueryReport::to_json_pretty) an indented
+document, for people. Neither can fail.
+
+The `json` feature builds on the `serde` feature, which on its own makes
+`QueryReport` and the types in it implement `Serialize` and `Deserialize`,
+for any other format or to read a report back:
+
+```rust,ignore
+let json = serde_json::to_string(&scoped.report)?;
+let report: queryhound::QueryReport = serde_json::from_str(&json)?;
 ```
 
 Violations are tagged with a `kind` field (`"repeated_select"`,
@@ -358,7 +372,8 @@ A repeated `SELECT` is not always a bug:
   normalization, not an AST. Statements that are semantically equivalent
   but written differently (reordered clauses, extra parentheses, aliases)
   are **not** grouped together. Nested block comments (`/* /* */ */`,
-  valid in PostgreSQL) are not supported. MySQL's backslash escapes in
+  valid in PostgreSQL) and MySQL's `#` line comments (`#` is an operator
+  in PostgreSQL) are not supported. MySQL's backslash escapes in
   plain strings (`'it\'s'`) are not either: in standard SQL, and in
   PostgreSQL, a backslash in a plain string is an ordinary character, so
   `'C:\'` is a complete string, and QueryHound cannot tell which rule
@@ -386,3 +401,26 @@ A repeated `SELECT` is not always a bug:
   driver-managed background thread, that query's event may arrive after
   the scope has ended and is dropped. Nothing panics; the query is just
   not counted.
+
+# Performance
+
+QueryHound's work happens in the layer, synchronously, as each
+`sqlx::query` event is emitted. Measured with `cargo bench --bench
+overhead` (synthetic SQLx-shaped events, release build, one x86-64 core;
+your numbers will differ, the proportions should not):
+
+| Situation | Per query |
+|---|---|
+| `tracing` event with no QueryHound layer (for comparison) | ~7 ns |
+| QueryHound layer installed, query outside any scope | ~9 ns |
+| Inside a scope, the same statement repeated (an N+1 loop) | ~0.6 µs |
+| Inside a scope, under two `tracing` spans | ~0.7 µs |
+| Inside a scope, every statement different | ~1 µs |
+
+Outside a scope, the layer only checks whether the event belongs to one,
+so leaving it installed in production costs next to nothing. Inside a
+scope, the cost is canonicalizing and grouping the statement text (it
+grows with the statement's length), a small fraction of any real database
+round trip. Memory per scope grows with the number of *distinct*
+statements, and is bounded by
+[`analysis_limit`](crate::QueryHoundConfig::analysis_limit).

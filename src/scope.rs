@@ -559,6 +559,12 @@ impl ScopeBuilder<'_> {
 mod tests {
     use super::*;
 
+    /// These tests drive the registry directly, with no layer installed,
+    /// so no scope is ever observed.
+    fn unobserved_builder() -> QueryHoundBuilder {
+        QueryHoundBuilder::default().require_observation(false)
+    }
+
     #[test]
     fn scope_ids_are_unique_and_increasing() {
         let registry = ScopeRegistry::new();
@@ -667,7 +673,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_preserves_the_future_output() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .build()
             .expect("default config is valid");
         let scoped = queryhound.scope("scope").run(async { vec![1, 2, 3] }).await;
@@ -677,7 +683,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_level_threshold_override_is_used_instead_of_the_handle_default() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .repetition_threshold(3)
             .build()
             .expect("default config is valid");
@@ -711,7 +717,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_without_an_override_uses_the_handle_default_threshold() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .repetition_threshold(3)
             .build()
             .expect("default config is valid");
@@ -744,7 +750,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_level_threshold_override_of_zero_is_clamped_to_one() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .build()
             .expect("default config is valid");
 
@@ -781,7 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_level_query_budget_replaces_the_handle_budget() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .query_budget(10)
             .build()
             .expect("valid config");
@@ -825,7 +831,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_level_ignores_and_allowances_add_to_the_handle_ones() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .repetition_threshold(1)
             .ignore_statement("FROM audit")
             .build()
@@ -881,7 +887,7 @@ mod tests {
     #[cfg(feature = "regex")]
     #[tokio::test]
     async fn scope_level_regex_ignores_apply() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .repetition_threshold(1)
             .build()
             .expect("valid config");
@@ -910,7 +916,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_accepts_a_non_send_future() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .build()
             .expect("default config is valid");
         let shared = std::rc::Rc::new(7);
@@ -926,7 +932,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_preserves_a_result_output_without_flattening_it() {
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .build()
             .expect("default config is valid");
         let scoped: ScopedOutput<Result<i32, &str>> =
@@ -946,7 +952,7 @@ mod tests {
         // works normally. `active_scope_count` is a `cfg(test)`-only
         // diagnostic (see above) precisely so this check never needs to
         // be exposed on the public `QueryHound`/`ScopeBuilder` API.
-        let (queryhound, _layer) = QueryHoundBuilder::default()
+        let (queryhound, _layer) = unobserved_builder()
             .build()
             .expect("default config is valid");
         let registry_handle = Arc::clone(&queryhound.registry);

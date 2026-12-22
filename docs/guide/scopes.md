@@ -92,10 +92,9 @@ fn test_queryhound() -> QueryHound {
     static INSTANCE: OnceLock<QueryHound> = OnceLock::new();
     INSTANCE
         .get_or_init(|| {
+            // A test whose scope the layer never saw fails, instead of
+            // passing vacuously (see the setup guide).
             let (queryhound, layer) = QueryHound::builder()
-                // Fails tests whose scope the layer never saw, instead of
-                // letting them pass vacuously (see the setup guide).
-                .require_observation(true)
                 .build()
                 .expect("valid configuration");
             tracing_subscriber::registry().with(layer).init();
@@ -159,7 +158,10 @@ example to collect reports in an end-to-end test or to export them.
 
 This is meant for development and staging environments, and for
 end-to-end tests: every request pays for one scope and keeps its SQL text
-in memory until it completes.
+in memory until it completes. Install the middleware only where the
+QueryHound layer is installed too: otherwise every request's scope goes
+unobserved, and by default each one logs a
+[`NotObserved`](crate::QueryViolation::NotObserved) warning.
 
 # Nested scopes
 

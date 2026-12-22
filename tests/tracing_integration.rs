@@ -542,10 +542,11 @@ async fn a_scope_seen_by_its_layer_is_observed() {
 }
 
 #[tokio::test]
-async fn a_scope_without_its_layer_installed_is_not_observed() {
+async fn without_require_observation_an_unobserved_scope_is_clean_but_warns() {
     let (queryhound, _layer) = QueryHound::builder()
+        .require_observation(false)
         .build()
-        .expect("default configuration is valid");
+        .expect("valid configuration");
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry());
 
     let scoped = queryhound
@@ -562,11 +563,10 @@ async fn a_scope_without_its_layer_installed_is_not_observed() {
 }
 
 #[tokio::test]
-async fn require_observation_turns_an_unobserved_scope_into_a_violation() {
+async fn by_default_an_unobserved_scope_is_a_violation() {
     let (queryhound, layer) = QueryHound::builder()
-        .require_observation(true)
         .build()
-        .expect("valid configuration");
+        .expect("default configuration is valid");
 
     // Without the layer: not observed, so not clean.
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry());

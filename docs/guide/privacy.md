@@ -15,7 +15,7 @@ safety.
   sensitive values into SQL.
 - Reports should be treated as potentially sensitive diagnostic artifacts.
   That includes everything derived from them: JSON exported with the
-  `serde` feature, [baseline](crate::guide::detection#baselines) files
+  `json` or `serde` feature, [baseline](crate::guide::detection#baselines) files
   (which store each known statement's grouping key), and the log events
   [`QueryReport::warn_if_not_clean`](crate::QueryReport::warn_if_not_clean)
   and the Tower middleware emit. With

@@ -5,6 +5,60 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc.1] - 2026-12-17
+
+The release candidate for 1.0.0, which freezes the API: 1.0.0 will follow
+with no breaking changes, only fixes from feedback on this release. What
+1.x promises is set out in the new [stability guide](https://docs.rs/queryhound/latest/queryhound/guide/stability/index.html).
+
+### Breaking changes
+
+- `require_observation` is now **on by default**: a scope that no layer of
+  its `QueryHound` instance saw gets a `QueryViolation::NotObserved`, so a
+  misconfigured subscriber fails tests instead of letting them pass with
+  an empty report. Where the layer may be absent on purpose (installed
+  only in some environments, say), build with
+  `.require_observation(false)`.
+- `QueryHoundBuilder::maximum_queries_per_scope`, deprecated in 0.5.0, is
+  removed: use `analysis_limit`.
+- Canonicalization removes every trailing semicolon, not just one, and
+  only trims ASCII whitespace from the ends of a statement, matching the
+  whitespace it collapses inside it. Canonicalizing a canonical statement
+  now changes nothing, so `fingerprint::grouping_key` of a report's
+  `canonical_statement` always equals the group's `grouping_key` (both
+  found by fuzzing).
+- Backtick-quoted identifiers (`` `order` ``, as in MySQL and SQLite) are
+  now recognized as quoted: their content is kept verbatim, and is no
+  longer lowercased for grouping or scanned for comments and write
+  keywords. Statements containing them may group differently, so a
+  baseline may need regenerating.
+
+### Added
+
+- `json` feature: `QueryReport::to_json()` (one compact line, for logs)
+  and `QueryReport::to_json_pretty()` (indented), the report's `serde`
+  serialization as a string, without any code of your own. Turns on the
+  `serde` feature.
+- The `NotObserved` report text now explains the likely causes and how to
+  turn the check off.
+- Guide: a stability page (SemVer coverage, deprecations, MSRV and SQLx
+  support policies), and a performance section in the detection page.
+- MySQL integration tests (`tests/mysql_integration.rs`, run when
+  `MYSQL_DATABASE_URL` is set), and a CI job running them against
+  MySQL 8.4.
+- Fuzz targets for canonicalization and grouping, and for baseline files
+  (`fuzz/`, with `cargo fuzz`), and a CI job running each for a minute.
+- Benchmarks of the per-query cost (`cargo bench --bench overhead`).
+
+### Migrating from 0.5
+
+- Tests that already used `.require_observation(true)` need no change; the
+  call can be removed. Applications whose scopes run where the layer is
+  not installed should add `.require_observation(false)`.
+- Replace `.maximum_queries_per_scope(n)` with `.analysis_limit(n)`.
+- If you keep a baseline and your statements use backtick-quoted
+  identifiers or end in several semicolons, regenerate it.
+
 ## [0.5.0] - 2026-12-16
 
 0.5 is meant to be the last release with breaking API changes before 1.0.

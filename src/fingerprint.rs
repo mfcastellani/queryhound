@@ -22,19 +22,20 @@
 ///
 /// Canonicalization:
 ///
-/// - Trims leading and trailing whitespace.
+/// - Trims leading and trailing ASCII whitespace.
 /// - Removes `--` line comments and `/* ... */` block comments that appear
 ///   outside of quoted regions, treating each one as whitespace. Block
 ///   comments are not nested; an unterminated comment runs to the end of
 ///   the statement.
-/// - Removes a single trailing semicolon (and any whitespace before it).
+/// - Removes trailing semicolons (and any whitespace before them).
 /// - Collapses runs of ASCII whitespace outside of quoted regions into a
 ///   single space.
 /// - Preserves quoted regions verbatim, including any whitespace and any
 ///   comment-like text they contain: single-quoted string literals
 ///   (`'it''s'`), PostgreSQL escape strings (`E'it\'s'`), PostgreSQL
-///   dollar-quoted strings (`$$...$$`, `$fn$...$fn$`) and double-quoted
-///   identifiers.
+///   dollar-quoted strings (`$$...$$`, `$fn$...$fn$`), double-quoted
+///   identifiers and backtick-quoted identifiers (``` `order` ```, as in
+///   MySQL and SQLite).
 ///
 /// It does **not** lowercase the statement, reorder clauses, or replace
 /// literal values. Two statements that are semantically equivalent but
@@ -54,7 +55,9 @@
 /// assert_eq!(a, c);
 /// ```
 pub fn canonicalize(sql: &str) -> String {
-    let sql = sql.trim();
+    // ASCII only, like the whitespace collapsing below: trimming more would
+    // make canonicalizing twice differ from canonicalizing once.
+    let sql = sql.trim_ascii();
 
     let mut out = String::with_capacity(sql.len());
     let mut pending_space = false;
@@ -113,9 +116,10 @@ pub fn canonicalize(sql: &str) -> String {
     // trailing comment (`SELECT 1; -- done`) is still recognized as final.
     // `out` never ends in whitespace: a pending space is only flushed
     // before a non-whitespace character.
-    if out.ends_with(';') {
+    // All of them, so canonicalizing a canonical statement changes nothing.
+    while out.ends_with(';') {
         out.pop();
-        out.truncate(out.trim_end().len());
+        out.truncate(out.trim_ascii_end().len());
     }
 
     out
@@ -133,7 +137,7 @@ fn flush_pending_space(out: &mut String, pending_space: &mut bool) {
 enum Quoted {
     /// A string literal: `'...'`, `E'...'` or a dollar-quoted `$$...$$`.
     String,
-    /// A double-quoted identifier: `"..."`.
+    /// A quoted identifier: `"..."` or `` `...` ``.
     Identifier,
 }
 
@@ -148,6 +152,7 @@ enum Quoted {
 /// - `E'...'` (PostgreSQL escape strings), where `\` also escapes the next
 ///   character, so `E'it\'s'` is one string;
 /// - `"..."`, where `""` is an escaped quote;
+/// - `` `...` ``, where a doubled backtick is an escaped backtick;
 /// - `$$...$$` and `$tag$...$tag$` (PostgreSQL dollar quoting), with no
 ///   escapes at all. A tag cannot start with a digit, so `$1` is a
 ///   placeholder, not a dollar quote.
@@ -160,6 +165,7 @@ fn quoted_region(sql: &str, start: usize, previous: Option<char>) -> Option<(Quo
     let end = match rest.chars().next()? {
         '\'' => (Quoted::String, closing_quote_end(rest, 1, '\'', false)),
         '"' => (Quoted::Identifier, closing_quote_end(rest, 1, '"', false)),
+        '`' => (Quoted::Identifier, closing_quote_end(rest, 1, '`', false)),
         'e' | 'E' if !continues_identifier && rest[1..].starts_with('\'') => {
             (Quoted::String, closing_quote_end(rest, 2, '\'', true))
         }
@@ -222,7 +228,8 @@ fn dollar_tag_len(rest: &str) -> Option<usize> {
 /// share a group. That is safe without a full SQL parser because the scan
 /// already knows where quotes are: keywords are case-insensitive, and
 /// unquoted identifiers are case-insensitive in PostgreSQL and SQLite.
-/// String literals and double-quoted identifiers are kept verbatim.
+/// String literals and quoted identifiers (`"..."`, `` `...` ``) are kept
+/// verbatim.
 ///
 /// With `normalize_literals` (see
 /// [`QueryHoundConfig::normalize_literals`](crate::QueryHoundConfig::normalize_literals)):
@@ -326,7 +333,7 @@ pub(crate) fn grouping_key_of_canonical(canonical: &str, normalize_literals: boo
 /// placeholders in a normalized grouping key with `in (...)`.
 ///
 /// Runs on a key whose string literals are already `?`, so the only
-/// quoted regions left are double-quoted identifiers, which are skipped.
+/// quoted regions left are quoted identifiers, which are skipped.
 fn collapse_in_lists(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
     let mut previous: Option<char> = None;
@@ -334,10 +341,10 @@ fn collapse_in_lists(key: &str) -> String {
 
     while let Some(c) = key[index..].chars().next() {
         let rest = &key[index..];
-        if c == '"' {
-            let end = index + closing_quote_end(rest, 1, '"', false);
+        if c == '"' || c == '`' {
+            let end = index + closing_quote_end(rest, 1, c, false);
             out.push_str(&key[index..end]);
-            previous = Some('"');
+            previous = Some(c);
             index = end;
             continue;
         }
@@ -592,6 +599,46 @@ mod tests {
         assert_eq!(
             canonicalize(r#"SELECT "My  Column"   FROM "My Table""#),
             r#"SELECT "My  Column" FROM "My Table""#
+        );
+    }
+
+    #[test]
+    fn removes_every_trailing_semicolon_so_canonicalization_is_idempotent() {
+        assert_eq!(canonicalize("SELECT 1;;"), "SELECT 1");
+        assert_eq!(canonicalize("SELECT 1 ; ; -- done"), "SELECT 1");
+        assert_eq!(canonicalize("$;;"), "$");
+        // Found by fuzzing: a vertical tab is not ASCII whitespace in Rust,
+        // so it must survive trimming like it survives collapsing.
+        assert_eq!(canonicalize("1\u{b}/*;"), "1\u{b}");
+        for sql in [
+            "SELECT 1;;",
+            "$;;",
+            "SELECT ';' ;",
+            "a /* x */ ; ;",
+            "1\u{b}/*;",
+        ] {
+            let canonical = canonicalize(sql);
+            assert_eq!(canonicalize(&canonical), canonical, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn preserves_backtick_quoted_identifiers() {
+        assert_eq!(
+            canonicalize("SELECT `My  Column` FROM `order` -- note\nWHERE `a``b` = ?"),
+            "SELECT `My  Column` FROM `order` WHERE `a``b` = ?"
+        );
+        assert_eq!(
+            canonicalize("SELECT `--not a comment`  FROM t"),
+            "SELECT `--not a comment` FROM t"
+        );
+        assert_eq!(
+            grouping_key("SELECT `Name` FROM `Users` WHERE id IN (?, ?)", true),
+            "select `Name` from `Users` where id in (...)"
+        );
+        assert_eq!(
+            classify_statement("WITH `delete` AS (SELECT 1) SELECT * FROM `delete`"),
+            StatementKind::Select
         );
     }
 

@@ -367,6 +367,49 @@ impl QueryReport {
     }
 }
 
+#[cfg(feature = "json")]
+#[cfg_attr(docsrs, doc(cfg(feature = "json")))]
+impl QueryReport {
+    /// The report as compact, single-line JSON, for logs and CI
+    /// artifacts. Requires the `json` crate feature.
+    ///
+    /// The format is the report's `serde` serialization (the `json`
+    /// feature turns on `serde`), described in
+    /// [Exporting reports](crate::guide::detection#exporting-reports). To
+    /// read a report back, use `serde_json::from_str` with the `serde`
+    /// feature.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use queryhound::QueryHound;
+    ///
+    /// # async fn run() {
+    /// let (queryhound, _layer) = QueryHound::builder().build().unwrap();
+    /// let report = queryhound.scope("GET /users").run(async {}).await.report;
+    ///
+    /// let json = report.to_json();
+    /// assert!(json.starts_with(r#"{"scope_name":"GET /users","#));
+    /// # }
+    /// ```
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect(JSON_INFALLIBLE)
+    }
+
+    /// The report as indented, multi-line JSON, for reading. Otherwise the
+    /// same as [`to_json`](Self::to_json).
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).expect(JSON_INFALLIBLE)
+    }
+}
+
+/// Why `to_json` cannot fail: a report holds only strings, integers,
+/// finite floats (durations), options, lists and structs, all of which
+/// JSON can represent; `serde_json` only fails on non-string map keys or a
+/// failing custom `Serialize`, and a report has neither.
+#[cfg(feature = "json")]
+const JSON_INFALLIBLE: &str = "a QueryReport always serializes to JSON";
+
 /// The `tracing` target of the events [`QueryReport::warn_if_not_clean`]
 /// emits.
 pub(crate) const REPORT_TARGET: &str = "queryhound::report";
@@ -410,7 +453,7 @@ impl fmt::Display for QueryReport {
         if !self.observed {
             writeln!(
                 f,
-                "warning: no QueryHoundLayer of this QueryHound instance saw this scope, so none of its queries could be recorded. Check that the layer is installed in the global default subscriber and that no filter disables the `queryhound::scope` span."
+                "warning: no QueryHoundLayer of this QueryHound instance saw this scope, so none of its queries could be recorded. Check that the layer is installed in the global default subscriber (not a thread-local default, and not after another global subscriber was already set), that it belongs to this QueryHound instance, and that no filter disables the `queryhound::scope` span."
             )?;
             writeln!(f)?;
         }
@@ -448,7 +491,7 @@ impl fmt::Display for QueryReport {
                 QueryViolation::NotObserved {} => {
                     writeln!(
                         f,
-                        "Scope not observed: require_observation is on, so a scope no layer saw is a violation."
+                        "Scope not observed: its report would be empty and clean without having checked anything. Install the QueryHoundLayer (see the warning above), or, if the layer is absent on purpose, build QueryHound with `.require_observation(false)`."
                     )?;
                 }
             }
@@ -753,7 +796,8 @@ pub(crate) mod tests {
         report.violations.push(QueryViolation::NotObserved {});
         let text = report.to_string();
         assert!(text.starts_with("queryhound report for scope \"example\" is not clean"));
-        assert!(text.contains("Scope not observed: require_observation is on"));
+        assert!(text.contains("Scope not observed:"));
+        assert!(text.contains(".require_observation(false)"));
     }
 
     #[test]
@@ -826,5 +870,31 @@ pub(crate) mod tests {
             "total_rows_affected": null
         }]);
         assert!(serde_json::from_value::<QueryReport>(json).is_err());
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn to_json_matches_the_serde_serialization() {
+        let mut report = clean_report();
+        report.violations.push(repeated("SELECT 1", 4));
+
+        let compact = report.to_json();
+        assert!(!compact.contains('\n'));
+        let pretty = report.to_json_pretty();
+        assert!(pretty.contains('\n'));
+
+        let expected = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::from_str::<QueryReport>(&compact).unwrap(),
+            report
+        );
     }
 }

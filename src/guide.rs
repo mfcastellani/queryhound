@@ -11,10 +11,12 @@
 //!   tasks.
 //! - [`detection`]: how detection works, the configuration reference,
 //!   repetition allowances, query budgets, statement canonicalization,
-//!   reports, exporting reports, baselines, false positives and known
-//!   limitations.
+//!   reports, exporting reports, baselines, false positives, known
+//!   limitations and performance.
 //! - [`compatibility`]: supported SQLx and Rust versions, exactly what
 //!   QueryHound reads from SQLx's query events, and SeaORM.
+//! - [`stability`]: what each release may change: SemVer, deprecations,
+//!   the MSRV, supported SQLx versions and databases.
 //! - [`privacy`]: what QueryHound captures, and its safety guarantees.
 
 #[doc = include_str!("../docs/guide/setup.md")]
@@ -28,6 +30,9 @@ pub mod detection {}
 
 #[doc = include_str!("../docs/guide/compatibility.md")]
 pub mod compatibility {}
+
+#[doc = include_str!("../docs/guide/stability.md")]
+pub mod stability {}
 
 #[doc = include_str!("../docs/guide/privacy.md")]
 pub mod privacy {}
