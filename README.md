@@ -43,7 +43,7 @@ reported.
 
 ```toml
 [dependencies]
-queryhound = "1.0.0-rc.1"
+queryhound = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
@@ -161,8 +161,8 @@ The [guide on docs.rs][guide] covers everything else:
 
 | QueryHound  | Tested SQLx  | Status      |
 |-------------|--------------|-------------|
-| 1.0.0-rc.1  | 0.8.6, 0.9.1 | Release candidate |
-| 0.5.x       | 0.8.6, 0.9.1 | Supported until 1.0.0 |
+| 1.0.x       | 0.8.6, 0.9.1 | Supported   |
+| 0.5.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.4.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.3.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.1.x–0.2.x | 0.8.6        | Superseded  |
@@ -174,8 +174,8 @@ policies, are in [Stability][stability]. Changes are listed in the
 
 ## Roadmap
 
-1.0.0-rc.1 freezes the API: 1.0.0 will follow with no breaking changes,
-only fixes from feedback on the release candidate.
+1.0 is stable: new features arrive in minor releases, without breaking
+changes (see [Stability][stability]).
 
 Not planned: eager-loading recommendations, `EXPLAIN` inspection, database
 proxies or wire-protocol interception, procedural macros, automatic

@@ -58,7 +58,7 @@ substring matching:
 
 ```toml
 [dependencies]
-queryhound = { version = "1.0.0-rc.1", features = ["regex"] }
+queryhound = { version = "1.0", features = ["regex"] }
 ```
 
 ```rust,ignore

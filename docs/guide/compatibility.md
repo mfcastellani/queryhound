@@ -8,8 +8,8 @@ PostgreSQL and MySQL.
 
 | QueryHound  | Tested SQLx  | Status      |
 |-------------|--------------|-------------|
-| 1.0.0-rc.1  | 0.8.6, 0.9.1 | Release candidate |
-| 0.5.x       | 0.8.6, 0.9.1 | Supported until 1.0.0 |
+| 1.0.x       | 0.8.6, 0.9.1 | Supported   |
+| 0.5.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.4.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.3.x       | 0.8.6, 0.9.1 | Superseded  |
 | 0.1.x–0.2.x | 0.8.6        | Superseded  |

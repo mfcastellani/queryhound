@@ -3,7 +3,7 @@ versions.
 
 # Semantic versioning
 
-From 1.0.0, QueryHound follows [Semantic Versioning](https://semver.org):
+QueryHound follows [Semantic Versioning](https://semver.org):
 nothing covered below changes incompatibly within a major version (1.x).
 Breaking changes wait for 2.0.0, and are listed in the changelog with
 migration notes.
@@ -52,6 +52,27 @@ Not covered at all:
   report's fields, or its serialized form, instead.
 - **Anything undocumented**, such as the internal way the layer recognizes
   SQLx's events.
+
+# Public dependencies
+
+Some of QueryHound's dependencies are part of its API, because their types
+or traits appear in it:
+
+| Dependency | Version | Where it appears |
+|---|---|---|
+| `tracing-subscriber` | 0.3 | [`QueryHoundLayer`](crate::QueryHoundLayer) implements its `Layer` trait. |
+| `regex` | 1 | With the `regex` feature: [`ScopeBuilder::ignore_statement_regex`](crate::ScopeBuilder::ignore_statement_regex) and [`IgnoredRegexPattern::regex`](crate::IgnoredRegexPattern::regex). |
+| `serde` | 1 | With the `serde` feature: the `Serialize` and `Deserialize` impls. |
+| `tower-layer`, `tower-service` | 0.3 | With the `tower` feature: [`ScopeLayer`](crate::tower::ScopeLayer) and [`ScopeService`](crate::tower::ScopeService) implement their traits. |
+
+Moving to an incompatible version of one of them (say, `tower-service`
+0.4) would break your code, so it is treated like any other breaking
+change and waits for QueryHound 2.0. Where possible, support for the new
+version is added in a minor release, *alongside* the old one, behind a new
+feature. Compatible updates (a new `regex` 1.x) are not breaking.
+
+Private dependencies, such as `thiserror` and `serde_json`, can change in
+any release.
 
 # Deprecation
 

@@ -5,11 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0-rc.1] - 2026-12-17
+## [1.0.0] - 2026-12-21
 
-The release candidate for 1.0.0, which freezes the API: 1.0.0 will follow
-with no breaking changes, only fixes from feedback on this release. What
-1.x promises is set out in the new [stability guide](https://docs.rs/queryhound/latest/queryhound/guide/stability/index.html).
+The first stable release. From here on QueryHound follows Semantic
+Versioning: breaking changes wait for 2.0. What 1.x promises (the API,
+defaults, the serialized report, baseline files, public dependencies, the
+MSRV and supported SQLx versions) is set out in the new
+[stability guide](https://docs.rs/queryhound/latest/queryhound/guide/stability/index.html).
 
 ### Breaking changes
 
@@ -41,8 +43,9 @@ with no breaking changes, only fixes from feedback on this release. What
   `serde` feature.
 - The `NotObserved` report text now explains the likely causes and how to
   turn the check off.
-- Guide: a stability page (SemVer coverage, deprecations, MSRV and SQLx
-  support policies), and a performance section in the detection page.
+- Guide: a stability page (SemVer coverage, public dependencies,
+  deprecations, MSRV and SQLx support policies), and a performance section
+  in the detection page.
 - MySQL integration tests (`tests/mysql_integration.rs`, run when
   `MYSQL_DATABASE_URL` is set), and a CI job running them against
   MySQL 8.4.

@@ -4,7 +4,7 @@ Installing QueryHound and wiring its layer into your `tracing` subscriber.
 
 ```toml
 [dependencies]
-queryhound = "1.0.0-rc.1"
+queryhound = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
