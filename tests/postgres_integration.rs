@@ -12,7 +12,9 @@
 //! `sqlx_integration.rs` covers the same path with SQLite; this file checks
 //! that the PostgreSQL driver emits the same `sqlx::query` events, and
 //! exercises PostgreSQL-only syntax: `$1` placeholders, dollar-quoted
-//! strings and `= ANY($1)` / `IN ($1, $2, ...)` lists.
+//! strings and `= ANY($1)` / `IN ($1, $2, ...)` lists. It also checks that
+//! grouping does not depend on the connection: lookups that fan out across
+//! several pooled connections are grouped together.
 //!
 //! Like `sqlx_integration.rs`, it installs a *global* subscriber, shared by
 //! every test in this file.
@@ -34,15 +36,20 @@ fn shared_queryhound() -> QueryHound {
         .clone()
 }
 
-/// Connects to `DATABASE_URL`, or returns `None` (skipping the test) when
-/// it is not set.
+/// Connects to `DATABASE_URL` with a single-connection pool, or returns
+/// `None` (skipping the test) when it is not set.
 async fn connect() -> Option<PgPool> {
+    connect_with(1).await
+}
+
+/// Like [`connect`], with a pool of up to `max_connections` connections.
+async fn connect_with(max_connections: u32) -> Option<PgPool> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
         eprintln!("DATABASE_URL is not set; skipping the PostgreSQL test");
         return None;
     };
     let pool = PgPoolOptions::new()
-        .max_connections(1)
+        .max_connections(max_connections)
         .connect(&url)
         .await
         .expect("connects to DATABASE_URL");
@@ -176,4 +183,89 @@ async fn in_lists_and_dollar_quotes_group_with_normalize_literals() {
         1,
         "with normalize_literals they share one key: {keys:?}"
     );
+}
+
+/// One "author lookup" that holds its connection for a moment, so that
+/// concurrent lookups cannot all reuse the same pooled connection. Returns
+/// the PostgreSQL backend PID that served it.
+async fn lookup_author(pool: &PgPool, id: i64) -> i32 {
+    let (pid, _id): (i32, i64) =
+        sqlx::query_as("SELECT pg_backend_pid(), $1::BIGINT AS id FROM pg_sleep(0.1)")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("looks up one author");
+    pid
+}
+
+#[tokio::test]
+async fn repeated_lookups_across_pooled_connections_are_grouped_together() {
+    let Some(pool) = connect_with(5).await else {
+        return;
+    };
+    let queryhound = shared_queryhound();
+
+    let scoped = queryhound
+        .scope("author lookups fanned out across the pool")
+        .run(async {
+            // Concurrent, in the scope's own task: each lookup checks out
+            // its own connection while the others still hold theirs.
+            let pids = tokio::join!(
+                lookup_author(&pool, 1),
+                lookup_author(&pool, 2),
+                lookup_author(&pool, 3),
+                lookup_author(&pool, 4),
+                lookup_author(&pool, 5),
+            );
+            <[i32; 5]>::from(pids)
+        })
+        .await;
+
+    let distinct_pids: std::collections::BTreeSet<i32> = scoped.output.into_iter().collect();
+    assert!(
+        distinct_pids.len() > 1,
+        "the lookups should run on several connections, got backends {distinct_pids:?}"
+    );
+
+    let report = scoped.report;
+    assert!(report.observed, "{report}");
+    assert_eq!(report.total_queries, 5, "{report}");
+    match report.violations.as_slice() {
+        [
+            QueryViolation::RepeatedSelect {
+                statement,
+                executions: 5,
+                threshold: 3,
+                ..
+            },
+        ] => assert!(statement.contains("pg_backend_pid()")),
+        other => panic!(
+            "expected one repeated SELECT across {} connections, got {other:?}\n{report}",
+            distinct_pids.len()
+        ),
+    }
+}
+
+#[tokio::test]
+async fn a_batched_lookup_on_a_multi_connection_pool_is_clean() {
+    let Some(pool) = connect_with(5).await else {
+        return;
+    };
+    let queryhound = shared_queryhound();
+
+    let scoped = queryhound
+        .scope("batched author lookup")
+        .query_budget(1)
+        .run(async {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM unnest($1::BIGINT[]) AS t(id)")
+                .bind([1_i64, 2, 3, 4, 5])
+                .fetch_all(&pool)
+                .await
+                .expect("looks up all authors")
+                .len()
+        })
+        .await;
+
+    assert_eq!(scoped.output, 5);
+    scoped.report.assert_clean();
 }
